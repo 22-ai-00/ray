@@ -384,3 +384,77 @@ def test_reflection_assistant_json_tier_max_turns_override():
     assert reflection.default_max_turns_for_tier("light", home_root=home.root) == 30
     assert reflection.default_max_turns_for_tier("daily", home_root=home.root) == 50
     assert reflection.default_max_turns_for_tier("weekly", home_root=home.root) == 48
+
+
+def test_reflection_daily_syncs_light_cursor_monotonically(tmp_path):
+    """Completed daily reflection advances light.last_episode_id so light never replays pre-daily episodes."""
+    home = AssistantHome()
+    home.bootstrap()
+    budget_mod.update_budget_config(home_root=home.root, unlimited=True)
+    ep_store = episodes.EpisodeStore(home.episodes_db_path)
+    now = _dt.datetime(2026, 12, 26, 22, 0, tzinfo=_dt.timezone.utc).timestamp()
+
+    ep_old = ep_store.record_episode(
+        session_id="s-old",
+        epoch_id=1,
+        turn_index=1,
+        user_text="Old conversation from 4 days ago.",
+        assistant_text="Done.",
+        timestamp=now - 4 * 86400,
+    )
+    ep_today = ep_store.record_episode(
+        session_id="s-today",
+        epoch_id=1,
+        turn_index=2,
+        user_text="Today conversation.",
+        assistant_text="Logged.",
+        timestamp=now - 600,
+    )
+
+    # Before daily runs, light cursor is at 0 and would queue ep_old + ep_today.
+    pre_dry = reflection.run_reflection("light", dry_run=True, now_ts=now)
+    assert pre_dry["would_run"] is True and pre_dry["counts"]["episodes"] == 2
+
+    srv = FakeChat([{"content": "Daily reflection completed."}])
+    try:
+        _configure_chat(srv.url)
+        d_res = reflection.run_reflection("daily", now_ts=now)
+        assert d_res["ok"] is True and d_res["status"] == "completed"
+    finally:
+        srv.close()
+
+    state = reflection.load_reflection_state(home.root)
+    assert state["light"]["last_episode_id"] == ep_today["id"]
+    assert state["light"]["last_episode_id"] > ep_old["id"]
+    # Daily sync must NOT fabricate light run count or last_run_ts.
+    assert state["light"]["runs"] == 0
+    assert state["light"]["last_run_ts"] is None
+
+    # Subsequent light reflection skips already-consolidated episodes instead of replaying ep_old.
+    post_dry = reflection.run_reflection("light", dry_run=True, now_ts=now + 60)
+    assert post_dry["would_run"] is False and post_dry["reason"] == "no_new_episodes"
+
+    # A new episode after daily IS picked up cleanly by light without replaying older ones.
+    ep_after = ep_store.record_episode(
+        session_id="s-after",
+        epoch_id=1,
+        turn_index=3,
+        user_text="Fresh episode after daily.",
+        assistant_text="Ack.",
+        timestamp=now + 120,
+    )
+    next_dry = reflection.run_reflection("light", dry_run=True, now_ts=now + 180)
+    assert next_dry["would_run"] is True and next_dry["counts"]["episodes"] == 1
+    assert "Fresh episode after daily." in next_dry["prompt"]
+    assert "Old conversation from 4 days ago." not in next_dry["prompt"]
+
+    # Worker-only daily update (max_episode_id=0) never regresses light.last_episode_id.
+    reflection._update_reflection_cursor(
+        home.root,
+        "daily",
+        {"max_episode_id": 0, "date": "2026-12-27", "week": "2026-W52"},
+        now + 86400,
+    )
+    after_zero = reflection.load_reflection_state(home.root)
+    assert after_zero["light"]["last_episode_id"] == ep_today["id"]
+    assert ep_after["id"] > ep_today["id"]

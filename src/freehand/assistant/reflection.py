@@ -315,7 +315,7 @@ def build_reflection_prompt(
             "- 避免重复写入 MEMORY.md 或 USER.md 中已有的事实。\n"
             f"- 保持启动文件在字符预算内（SELF/USER/MAP ≤ {max_f}，MEMORY ≤ {max_m}），"
             "长细节下沉到 `topics/<slug>.md`。\n"
-            "- 合并读写命令以节省轮次，确保在轮次预算内完成更新并给出简短收尾回复。\n"
+            "- 合并读写命令并控制单次输出精简（避免整库/大文件全量回显），确保在轮次预算内完成更新并给出简短收尾回复。\n"
             "- 不要修改助手家目录之外的无关文件。"
             f"{overflow_alert}"
         )
@@ -398,7 +398,7 @@ def build_reflection_prompt(
         "- Avoid duplicating facts already present in MEMORY.md or USER.md.\n"
         f"- Keep startup files within char budgets (SELF/USER/MAP <= {max_f}, MEMORY <= {max_m}); "
         "offload deep details to `topics/<slug>.md`.\n"
-        "- Batch reads and edits into concise commands so you finish and reply cleanly within the turn budget.\n"
+        "- Batch reads and edits into concise, bounded-output commands (avoid dumping large files or full logs) so you finish and reply cleanly within the turn budget.\n"
         "- Do not modify unrelated files outside your assistant home."
         f"{overflow_alert_en}"
     )
@@ -481,6 +481,11 @@ def _advance_cursor(tier: str, state: dict[str, Any], ctx: dict[str, Any], now_t
         slot["last_episode_id"] = max(prev, int(ctx.get("max_episode_id") or 0))
     elif tier == "daily":
         slot["last_date"] = ctx["date"]
+        daily_max_ep = int(ctx.get("max_episode_id") or 0)
+        if daily_max_ep > 0:
+            light_slot = updated.setdefault("light", _default_state()["light"])
+            prev_light = int(light_slot.get("last_episode_id") or 0)
+            light_slot["last_episode_id"] = max(prev_light, daily_max_ep)
     elif tier == "weekly":
         slot["last_week"] = ctx["week"]
     return updated
