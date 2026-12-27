@@ -46,6 +46,7 @@ _VALID_ROUTES = VALID_ROUTES
 _ROUTE_ALIASES = {"answer_now": "quick_reply"}
 _PEER_BOT_BLOCKED_ROUTES = frozenset({"interrupt", "steer_worker", "spawn_worker"})
 _TERMINAL_WORKER_STATUSES = frozenset({"completed", "failed", "canceled", "interrupted"})
+_TRIAGE_OFF_TOKENS = frozenset({"off", "disable", "disabled", "none", "false"})
 _BRIDGE_MARKER = "/api/bridge/v1"
 _BRIDGE_TRIAGE_SEM = threading.Semaphore(2)
 _CONFLICTING_EXTRA_KEYS = (
@@ -217,6 +218,8 @@ def _parse_proactive_checkin_s(raw: Any, default: float = DEFAULT_PROACTIVE_CHEC
         text = raw.strip()
         if not text:
             return default
+        if text.lower() in _TRIAGE_OFF_TOKENS:
+            return 0.0
         raw = text
     try:
         val = float(raw)

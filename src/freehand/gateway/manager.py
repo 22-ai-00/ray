@@ -184,6 +184,8 @@ class _DeliveryStream:
         chat_id: str,
         reply_to: str | None,
         progress_interval_s: float = PROGRESS_INTERVAL_S,
+        *,
+        is_peer_bot: bool = False,
     ) -> None:
         self.manager = manager
         self.key = key
@@ -198,6 +200,9 @@ class _DeliveryStream:
         self._retrying: bool = False
         self._last_retry_notice_at: float = 0.0
         self._last_queued_notice_at: float = 0.0
+        self._turn_is_peer_bot: bool = bool(is_peer_bot)
+        self._proactive_checkin_count: int = 0
+        self._last_side_or_checkin_at: float = 0.0
         self._notice_lock = threading.Lock()
         self._thinking_emoji: str = str(getattr(adapter, "thinking_emoji", "THINKING") or "THINKING")
         self._thinking_reactions: list[tuple[str, str]] = []
@@ -278,6 +283,7 @@ class _DeliveryStream:
         clipped_reply = " ".join(clean_reply.split())[:220]
         with self._notice_lock:
             self._last_busy_reply = clean_reply
+            self._last_side_or_checkin_at = time.monotonic()
             self._recent_exchanges.append({
                 "user": clean_user,
                 "reply": clipped_reply,
@@ -401,6 +407,7 @@ class _DeliveryStream:
         last_live_update_at = 0.0
         live_dirty = False
         model_call_seen_at = 0.0
+        last_checkin_probe_at = 0.0
 
         def _is_foreign_origin(ev: dict[str, Any]) -> bool:
             origin = ev.get("origin")
@@ -470,6 +477,9 @@ class _DeliveryStream:
             self._last_retry_notice_at = 0.0
             with self._notice_lock:
                 self._last_queued_notice_at = 0.0
+                self._proactive_checkin_count = 0
+                self._last_side_or_checkin_at = 0.0
+                self._turn_is_peer_bot = False
                 self._active_turn_token = uuid.uuid4().hex[:12]
                 self._recent_exchanges.clear()
                 self._last_busy_reply = ""
@@ -606,14 +616,106 @@ class _DeliveryStream:
             last_live_update_at = now_ts
             live_dirty = False
 
+        def _maybe_send_proactive_checkin(now_mono: float) -> None:
+            if (
+                self._closed
+                or in_handback
+                or foreign_turn
+                or not getattr(self.controller, "busy", False)
+            ):
+                return
+            with self._notice_lock:
+                if self._turn_is_peer_bot:
+                    return
+            try:
+                cfg = triage.load_triage_config()
+                proactive_checkin_s = float(
+                    cfg.get("proactive_checkin_s", triage.DEFAULT_PROACTIVE_CHECKIN_S)
+                )
+            except (TypeError, ValueError, Exception):  # noqa: BLE001
+                return
+            if not math.isfinite(proactive_checkin_s) or proactive_checkin_s <= 0.0:
+                return
+            long_snap_fn = getattr(self.controller, "long_running_snapshot", None)
+            if callable(long_snap_fn):
+                try:
+                    snap = dict(long_snap_fn() or {})
+                except Exception:  # noqa: BLE001
+                    return
+            else:
+                asked_at = float(getattr(self.controller, "asked_at", 0.0) or 0.0)
+                fallback_elapsed = max(
+                    now_mono - self.started_at,
+                    (time.time() - asked_at) if asked_at > 0.0 else 0.0,
+                )
+                snap = {
+                    "busy": bool(getattr(self.controller, "busy", False)),
+                    "elapsed_s": fallback_elapsed,
+                    "step_elapsed_s": 0.0,
+                    "idle_s": fallback_elapsed,
+                    "tool_name": "",
+                    "doing": getattr(self.controller, "doing", None),
+                    "retrying": bool(getattr(self.controller, "retry", None)),
+                    "tool_count": int(getattr(self.controller, "active_tool_count", 0) or 0),
+                    "active_turn_text": str(getattr(self.controller, "active_turn_text", "") or ""),
+                }
+            if not snap.get("busy"):
+                return
+            turn_text = str(snap.get("active_turn_text") or "")
+            if "[Peer bot @mention |" in turn_text[:200]:
+                return
+            try:
+                elapsed_s = float(snap.get("elapsed_s") or 0.0)
+                step_elapsed_s = float(snap.get("step_elapsed_s") or 0.0)
+                idle_s = float(snap.get("idle_s") or 0.0)
+            except (TypeError, ValueError):
+                return
+            retrying_flag = bool(snap.get("retrying") or self._retrying)
+            if elapsed_s < proactive_checkin_s:
+                return
+            if not (step_elapsed_s >= proactive_checkin_s or retrying_flag or idle_s >= proactive_checkin_s):
+                return
+            cooldown_s = max(proactive_checkin_s * 1.8, 90.0)
+            with self._notice_lock:
+                if self._turn_is_peer_bot or self._proactive_checkin_count >= 2:
+                    return
+                if (
+                    self._last_side_or_checkin_at > 0.0
+                    and (now_mono - self._last_side_or_checkin_at) < cooldown_s
+                ):
+                    return
+                self._proactive_checkin_count += 1
+                self._last_side_or_checkin_at = now_mono
+            raw_doing = snap.get("doing")
+            if isinstance(raw_doing, dict):
+                doing_str = str(
+                    raw_doing.get("label") or raw_doing.get("text") or raw_doing.get("kind") or ""
+                ).strip()
+            else:
+                doing_str = str(raw_doing or "").strip()
+            try:
+                msg_text = triage.build_proactive_checkin_message(
+                    turn_text,
+                    elapsed_s=elapsed_s,
+                    step_elapsed_s=step_elapsed_s,
+                    tool_name=str(snap.get("tool_name") or ""),
+                    doing=doing_str,
+                    retrying=retrying_flag,
+                    tool_count=int(snap.get("tool_count") or 0),
+                )
+            except Exception:  # noqa: BLE001
+                return
+            if msg_text:
+                self._safe_send(OutboundMessage(chat_id=self.chat_id, text=msg_text, reply_to=self.reply_to))
+
         try:
             while not self._closed:
                 wait_s = 0.25 if live_card else 1.0
                 try:
                     ev = self.inbox.get(timeout=wait_s)
                 except queue.Empty:
+                    now_idle = time.monotonic()
                     if live_card and not in_handback and not foreign_turn:
-                        now_idle = time.monotonic()
                         if turn_card_handle is not None and live_dirty:
                             _flush_live_card()
                         elif (
@@ -624,6 +726,8 @@ class _DeliveryStream:
                             and (_turn_mode() != "cot" or not has_produced_text)
                         ):
                             _flush_live_card(force=True)
+                    _maybe_send_proactive_checkin(now_idle)
+                    last_checkin_probe_at = now_idle
                     if not self.controller.busy and self.inbox.empty():
                         break
                     continue
@@ -651,6 +755,14 @@ class _DeliveryStream:
                         self._last_retry_notice_at = 0.0
                         if live_card:
                             _reset_turn_state()
+                        else:
+                            with self._notice_lock:
+                                self._proactive_checkin_count = 0
+                                self._last_side_or_checkin_at = 0.0
+                        with self._notice_lock:
+                            self._turn_is_peer_bot = (
+                                "[Peer bot @mention |" in str(ev.get("text") or "")[:200]
+                            )
                 elif kind == "steered_note":
                     if is_foreign or foreign_turn or in_handback or not live_card:
                         continue
@@ -1028,11 +1140,22 @@ class _DeliveryStream:
                     if isinstance(self.adapter, LocalAdapter):
                         self.adapter.notify_done(self.chat_id)
                     _reset_turn_state()
+                    if (
+                        not self.controller.busy
+                        and self.inbox.empty()
+                        and self.manager._has_busy_bursts_for_chat(self.adapter.platform, self.chat_id)
+                    ):
+                        break
                 elif kind == "idle":
                     self._retrying = False
                     if self.controller.busy or not self.inbox.empty():
                         continue
                     break
+                if kind not in ("turn_end", "idle"):
+                    now_loop = time.monotonic()
+                    if (now_loop - last_checkin_probe_at) >= 0.5:
+                        last_checkin_probe_at = now_loop
+                        _maybe_send_proactive_checkin(now_loop)
         finally:
             self._retrying = False
             self._clear_thinking_reactions()
@@ -1042,6 +1165,8 @@ class _DeliveryStream:
             self.manager._drop_delivery(self.key, self)
             if isinstance(self.adapter, LocalAdapter):
                 self.adapter.notify_done(self.chat_id)
+            if not self._closed and not self.manager._closed and not getattr(self.controller, "busy", False):
+                self.manager._flush_busy_bursts_for_chat(self.adapter.platform, self.chat_id)
 
 
 class GatewayManager:
@@ -1072,6 +1197,8 @@ class GatewayManager:
         self._burst_lock = threading.RLock()
         self._burst_pending: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._burst_gen = 0
+        self._busy_bursts: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._busy_burst_gen = 0
         self._deliveries: dict[tuple[str, str, str], _DeliveryStream] = {}
         self._triage_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self._managed_specs: dict[str, str] = {}
@@ -1148,6 +1275,95 @@ class GatewayManager:
                 if timer is not None:
                     timer.cancel()
             return entry
+
+    def _cancel_busy_burst(self, burst_key: tuple[str, str, str]) -> dict[str, Any] | None:
+        with self._burst_lock:
+            entry = self._busy_bursts.pop(burst_key, None)
+            if entry is not None:
+                timer = entry.get("timer")
+                if timer is not None:
+                    timer.cancel()
+            return entry
+
+    def _cancel_busy_bursts_for_chat(self, platform: str, chat_id: str) -> None:
+        with self._burst_lock:
+            keys = [k for k in self._busy_bursts if k[0] == platform and k[1] == chat_id]
+            for key in keys:
+                entry = self._busy_bursts.pop(key, None)
+                if entry is not None:
+                    timer = entry.get("timer")
+                    if timer is not None:
+                        timer.cancel()
+
+    def _has_busy_bursts_for_chat(self, platform: str, chat_id: str) -> bool:
+        with self._burst_lock:
+            return any(k[0] == platform and k[1] == chat_id for k in self._busy_bursts)
+
+    def _active_workers_snapshot(self, *, limit: int = 6) -> list[dict[str, Any]]:
+        wm = getattr(self.hub, "workers", None)
+        list_fn = getattr(wm, "list_workers", None)
+        if not callable(list_fn):
+            return []
+        kwargs: dict[str, Any] = {}
+        if _accepts_kwarg(list_fn, "status"):
+            kwargs["status"] = "active"
+        if _accepts_kwarg(list_fn, "limit"):
+            kwargs["limit"] = max(1, int(limit))
+        try:
+            raw = list_fn(**kwargs)
+        except Exception:  # noqa: BLE001
+            return []
+        items = raw.get("workers") if isinstance(raw, dict) else raw
+        if not isinstance(items, (list, tuple)):
+            return []
+        now_ts = time.time()
+        cap = max(1, int(limit))
+        out: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            status = str(item.get("status") or "").strip().lower()
+            if status not in ("queued", "running"):
+                continue
+            wid = str(item.get("id") or "").strip()
+            raw_title = str(item.get("title") or "").strip()
+            if not raw_title:
+                p_txt = str(item.get("prompt") or "").strip()
+                raw_title = p_txt.splitlines()[0] if p_txt else wid
+            title = asst_providers.redact_error_text(" ".join(raw_title.split()), limit=120)
+            elapsed_s = 0.0
+            raw_elapsed = item.get("elapsed_s")
+            if not isinstance(raw_elapsed, bool) and raw_elapsed is not None:
+                try:
+                    cand = float(raw_elapsed)
+                    if math.isfinite(cand) and cand >= 0.0:
+                        elapsed_s = cand
+                except (TypeError, ValueError):
+                    elapsed_s = 0.0
+            else:
+                for ts_key in ("started_at", "created_at"):
+                    raw_ts = item.get(ts_key)
+                    if isinstance(raw_ts, bool) or raw_ts is None:
+                        continue
+                    try:
+                        ts_val = float(raw_ts)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(ts_val) and ts_val > 0.0:
+                        elapsed_s = max(0.0, now_ts - ts_val)
+                        break
+            raw_summary = str(item.get("summary") or item.get("result_summary") or item.get("prompt") or "").strip()
+            summary = asst_providers.redact_error_text(" ".join(raw_summary.split()), limit=120)
+            out.append({
+                "id": wid,
+                "title": title[:120],
+                "status": status,
+                "elapsed_s": elapsed_s,
+                "summary": summary[:120],
+            })
+            if len(out) >= cap:
+                break
+        return out
 
     def _effective_adapter_specs(self) -> dict[str, tuple[dict[str, Any], str]]:
         """Return {platform: (effective_config, sha256_fingerprint)} for enabled channels."""
@@ -1432,6 +1648,7 @@ class GatewayManager:
         if not callable(stop_fn):
             return {"ok": False, "authorized": True, "stopped": False, "reason": "unsupported"}
         stop_fn()
+        self._cancel_busy_bursts_for_chat(clean_plat, clean_chat)
         return {"ok": True, "authorized": True, "stopped": True}
 
     def _bind_adapter_hooks(self, platform: str, adapter: PlatformAdapter) -> None:
@@ -1612,8 +1829,9 @@ class GatewayManager:
             deliveries = list(self._deliveries.values())
             self._deliveries.clear()
         with self._burst_lock:
-            pending = list(self._burst_pending.values())
+            pending = list(self._burst_pending.values()) + list(self._busy_bursts.values())
             self._burst_pending.clear()
+            self._busy_bursts.clear()
         for entry in pending:
             timer = entry.get("timer")
             if timer is not None:
@@ -1789,7 +2007,12 @@ class GatewayManager:
 
         cmd_reply = commands.handle_command(self, msg)
         if cmd_reply is not None:
-            self._cancel_burst((msg.platform, msg.chat_id, msg.sender_id))
+            cmd_burst_key = (msg.platform, msg.chat_id, msg.sender_id)
+            self._cancel_burst(cmd_burst_key)
+            self._cancel_busy_burst(cmd_burst_key)
+            raw_cmd = (msg.text or "").strip()
+            if raw_cmd and raw_cmd.split(None, 1)[0].lower().split("@", 1)[0] == "/stop":
+                self._cancel_busy_bursts_for_chat(msg.platform, msg.chat_id)
             self._send_reply(adapter, msg, cmd_reply)
             return {"status": "command", "reply": cmd_reply, "async": False}
 
@@ -1869,8 +2092,18 @@ class GatewayManager:
                     return {"status": "coalescing", "session_id": controller.dir.name, "async": True}
 
         prev = None if is_peer_bot else self._cancel_burst(burst_key)
+        prev_busy = (
+            None
+            if (is_peer_bot or bool(getattr(controller, "busy", False)))
+            else self._cancel_busy_burst(burst_key)
+        )
+        prefix_texts: list[str] = []
         if prev and prev.get("texts"):
-            prefix = "\n".join(prev["texts"])
+            prefix_texts.extend(prev["texts"])
+        if prev_busy and prev_busy.get("texts"):
+            prefix_texts.extend(prev_busy["texts"])
+        if prefix_texts:
+            prefix = "\n".join(prefix_texts)
             raw_text = f"{prefix}\n{raw_text}" if raw_text else prefix
             text = f"{prefix}\n\n{text}" if file_notes else raw_text
 
@@ -1903,6 +2136,54 @@ class GatewayManager:
             file_notes=[],
         )
 
+    def _flush_busy_burst(self, burst_key: tuple[str, str, str], expected_gen: int) -> None:
+        with self._burst_lock:
+            if self._closed:
+                return
+            entry = self._busy_bursts.get(burst_key)
+            if entry is None or entry.get("gen") != expected_gen:
+                return
+            self._busy_bursts.pop(burst_key, None)
+        merged_text = "\n".join(entry["texts"])
+        self._dispatch_inbound(
+            entry["controller"],
+            entry["adapter"],
+            entry["latest_msg"],
+            merged_text,
+            raw_text=merged_text,
+            images=[],
+            file_notes=[],
+            from_busy_burst=True,
+        )
+
+    def _flush_busy_bursts_for_chat(self, platform: str, chat_id: str) -> None:
+        entries: list[dict[str, Any]] = []
+        with self._burst_lock:
+            if self._closed:
+                return
+            keys = [k for k in self._busy_bursts if k[0] == platform and k[1] == chat_id]
+            for key in keys:
+                entry = self._busy_bursts.pop(key, None)
+                if entry is not None:
+                    timer = entry.get("timer")
+                    if timer is not None:
+                        timer.cancel()
+                    entries.append(entry)
+        for entry in entries:
+            if self._closed:
+                return
+            merged_text = "\n".join(entry["texts"])
+            self._dispatch_inbound(
+                entry["controller"],
+                entry["adapter"],
+                entry["latest_msg"],
+                merged_text,
+                raw_text=merged_text,
+                images=[],
+                file_notes=[],
+                from_busy_burst=True,
+            )
+
     def _ensure_delivery_stream(
         self,
         key: tuple[str, str, str],
@@ -1912,6 +2193,7 @@ class GatewayManager:
         reply_to: str | None,
         *,
         force_new: bool = False,
+        is_peer_bot: bool = False,
     ) -> tuple[_DeliveryStream, bool]:
         created = False
         with self._lock:
@@ -1930,6 +2212,7 @@ class GatewayManager:
                     chat_id,
                     reply_to,
                     progress_interval_s=self.progress_interval_s,
+                    is_peer_bot=is_peer_bot,
                 )
                 self._deliveries[key] = stream
                 created = True
@@ -2099,6 +2382,24 @@ class GatewayManager:
             is_peer_bot = bool(getattr(msg, "is_bot", False))
             bot_prefix = self._peer_bot_prefix(msg)
             triage_text = f"{bot_prefix}\n{raw_text}" if (bot_prefix and raw_text) else (bot_prefix or raw_text)
+            active_workers = self._active_workers_snapshot()
+            try:
+                triage_cfg: dict[str, Any] | None = triage.load_triage_config()
+            except Exception:  # noqa: BLE001
+                triage_cfg = None
+            try:
+                persona_cue = triage.load_persona_cue()
+            except Exception:  # noqa: BLE001
+                persona_cue = ""
+            recent_conversation: list[dict[str, str]] = []
+            conv_fn = getattr(controller, "recent_conversation_snapshot", None)
+            if callable(conv_fn):
+                try:
+                    raw_conv = conv_fn()
+                    if isinstance(raw_conv, (list, tuple)):
+                        recent_conversation = list(raw_conv)
+                except Exception:  # noqa: BLE001
+                    recent_conversation = []
 
             decision: dict[str, str] | None = None
             if eff_retrying and not is_peer_bot and self._triage_fn is None:
@@ -2113,26 +2414,27 @@ class GatewayManager:
                     retrying=True,
                     previous_reply=last_reply,
                     is_peer_bot=False,
+                    active_workers=active_workers,
                 )
             else:
                 fn = self._triage_fn or triage.classify_and_maybe_reply
-                call_kwargs: dict[str, Any] = {
+                all_kwargs: dict[str, Any] = {
                     "active_turn_text": eff_turn_text,
                     "active_tool_count": eff_tool_count,
                     "active_recent_steps": eff_steps,
                     "recalled_context": recalled_ctx,
-                }
-                optional_kwargs: dict[str, Any] = {
                     "active_doing": eff_doing,
                     "active_reasoning": eff_reasoning,
                     "elapsed_s": eff_elapsed_s,
                     "recent_side_exchanges": eff_exchanges,
                     "retrying": eff_retrying,
                     "is_peer_bot": is_peer_bot,
+                    "active_workers": active_workers,
+                    "persona_cue": persona_cue,
+                    "recent_conversation": recent_conversation,
+                    "triage_config": triage_cfg,
                 }
-                for opt_k, opt_v in optional_kwargs.items():
-                    if _accepts_kwarg(fn, opt_k):
-                        call_kwargs[opt_k] = opt_v
+                call_kwargs = {k: v for k, v in all_kwargs.items() if _accepts_kwarg(fn, k)}
                 try:
                     decision = fn(controller, triage_text, **call_kwargs)
                 except Exception as exc:  # noqa: BLE001
@@ -2147,6 +2449,10 @@ class GatewayManager:
             route = "defer" if is_peer_bot else "steer"
             ack_text = ""
             reply_text = ""
+            target_worker_id = ""
+            worker_message = ""
+            worker_title = ""
+            worker_prompt = ""
             if isinstance(decision, dict):
                 raw_route = str(decision.get("route") or "").strip().lower()
                 cand_route = triage._ROUTE_ALIASES.get(raw_route, raw_route)
@@ -2161,6 +2467,31 @@ class GatewayManager:
                 elif cand_route == "steer":
                     route, ack_text = "steer", cand_ack
                     parsed_ok = True
+                elif cand_route == "interrupt":
+                    route, ack_text, reply_text = "interrupt", cand_ack, cand_reply
+                    parsed_ok = True
+                elif cand_route == "steer_worker":
+                    raw_wid = decision.get("target_worker_id")
+                    if not isinstance(raw_wid, str):
+                        raw_wid = decision.get("worker_id")
+                    raw_wmsg = decision.get("worker_message")
+                    if not isinstance(raw_wmsg, str):
+                        raw_wmsg = decision.get("message")
+                    target_worker_id = raw_wid.strip() if isinstance(raw_wid, str) else ""
+                    worker_message = raw_wmsg.strip() if isinstance(raw_wmsg, str) else ""
+                    route, ack_text, reply_text = "steer_worker", cand_ack, cand_reply
+                    parsed_ok = True
+                elif cand_route == "spawn_worker":
+                    raw_wtitle = decision.get("worker_title")
+                    if not isinstance(raw_wtitle, str):
+                        raw_wtitle = decision.get("title")
+                    raw_wprompt = decision.get("worker_prompt")
+                    if not isinstance(raw_wprompt, str):
+                        raw_wprompt = decision.get("prompt")
+                    worker_title = raw_wtitle.strip() if isinstance(raw_wtitle, str) else ""
+                    worker_prompt = raw_wprompt.strip() if isinstance(raw_wprompt, str) else ""
+                    route, ack_text, reply_text = "spawn_worker", cand_ack, cand_reply
+                    parsed_ok = True
 
             if not parsed_ok:
                 fb = triage.fallback_busy_decision(
@@ -2174,6 +2505,7 @@ class GatewayManager:
                     retrying=eff_retrying,
                     previous_reply=last_reply,
                     is_peer_bot=is_peer_bot,
+                    active_workers=active_workers,
                 )
                 route = fb["route"]
                 ack_text = fb["ack"]
@@ -2198,10 +2530,14 @@ class GatewayManager:
                     retrying=eff_retrying,
                     previous_reply=last_reply,
                     is_peer_bot=False,
+                    active_workers=active_workers,
                 )
                 route = fb["route"]
                 ack_text = fb["ack"]
                 reply_text = fb["reply"]
+
+            if is_peer_bot and route in ("interrupt", "steer_worker", "spawn_worker"):
+                route, ack_text, reply_text = "defer", "", ""
 
             if self._closed:
                 if reacted_ok:
@@ -2215,7 +2551,7 @@ class GatewayManager:
                     and reply_text.strip() == last_reply.strip()
                     and triage.is_pure_status_query(raw_text)
                 ):
-                    reply_text = triage.synthesize_status_reply(
+                    reply_text = triage.build_live_status_reply(
                         raw_text,
                         active_turn_text=eff_turn_text,
                         active_doing=eff_doing,
@@ -2225,6 +2561,11 @@ class GatewayManager:
                         elapsed_s=eff_elapsed_s,
                         retrying=eff_retrying,
                         previous_reply=last_reply,
+                        active_workers=active_workers,
+                        persona_cue=persona_cue,
+                        recent_conversation=recent_conversation,
+                        triage_config=triage_cfg,
+                        is_peer_bot=is_peer_bot,
                     )
                 self._send_reply(adapter, msg, reply_text)
                 if reacted_ok:
@@ -2239,6 +2580,137 @@ class GatewayManager:
                         pass
                 return
 
+            if route == "interrupt" and not is_peer_bot:
+                burst_key = (msg.platform, msg.chat_id, msg.sender_id)
+                self._cancel_burst(burst_key)
+                self._cancel_busy_burst(burst_key)
+                stop_fn = getattr(controller, "interrupt", None) or getattr(controller, "abort", None)
+                if callable(stop_fn):
+                    try:
+                        stop_fn()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Busy interrupt exception (%s): %s",
+                            type(exc).__name__,
+                            asst_providers.redact_error_text(str(exc), limit=120),
+                        )
+                final_reply = reply_text or ack_text
+                if not final_reply or (last_reply and final_reply.strip() == last_reply.strip()):
+                    final_reply = triage.default_interrupt_ack(
+                        raw_text,
+                        previous_reply=last_reply,
+                        active_turn_text=eff_turn_text,
+                    )
+                self._send_reply(adapter, msg, final_reply)
+                if reacted_ok:
+                    self._remove_thinking_reaction(adapter, msg.chat_id, msg.message_id, thinking_emoji, thinking_rid)
+                if cur_stream is not None:
+                    cur_stream.record_busy_exchange(triage_text, final_reply, "interrupt")
+                rec_fn = getattr(controller, "record_side_exchange", None)
+                if callable(rec_fn):
+                    try:
+                        rec_fn(triage_text, final_reply, source=f"gateway:{msg.platform}")
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+
+            if route == "steer_worker" and not is_peer_bot:
+                wm = getattr(self.hub, "workers", None)
+                send_fn = getattr(wm, "send", None)
+                active_map = {w["id"]: w for w in active_workers if w.get("id")}
+                if callable(send_fn) and target_worker_id and target_worker_id in active_map:
+                    try:
+                        send_fn(target_worker_id, worker_message or raw_text)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Busy steer_worker failed (%s): %s",
+                            type(exc).__name__,
+                            asst_providers.redact_error_text(str(exc), limit=120),
+                        )
+                        route, ack_text, reply_text = "defer", "", ""
+                    else:
+                        w_title = str(active_map[target_worker_id].get("title") or "")
+                        final_reply = reply_text or ack_text
+                        if not final_reply or (last_reply and final_reply.strip() == last_reply.strip()):
+                            final_reply = triage.default_steer_worker_ack(
+                                raw_text,
+                                worker_title=w_title,
+                                worker_id=target_worker_id,
+                                previous_reply=last_reply,
+                            )
+                        self._send_reply(adapter, msg, final_reply)
+                        if reacted_ok:
+                            self._remove_thinking_reaction(
+                                adapter, msg.chat_id, msg.message_id, thinking_emoji, thinking_rid
+                            )
+                        if cur_stream is not None:
+                            cur_stream.record_busy_exchange(triage_text, final_reply, "steer_worker")
+                        rec_fn = getattr(controller, "record_side_exchange", None)
+                        if callable(rec_fn):
+                            try:
+                                rec_fn(triage_text, final_reply, source=f"gateway:{msg.platform}")
+                            except Exception:  # noqa: BLE001
+                                pass
+                        return
+                else:
+                    logger.warning(
+                        "Busy steer_worker degraded to defer (worker_id=%s, active=%d)",
+                        asst_providers.redact_error_text(target_worker_id or "missing", limit=40),
+                        len(active_map),
+                    )
+                    route, ack_text, reply_text = "defer", "", ""
+
+            if route == "spawn_worker" and not is_peer_bot:
+                wm = getattr(self.hub, "workers", None)
+                spawn_fn = getattr(wm, "spawn", None)
+                if callable(spawn_fn) and worker_prompt:
+                    optional_spawn_kwargs: dict[str, Any] = {
+                        "title": worker_title,
+                        "origin_platform": msg.platform,
+                        "origin_chat_id": msg.chat_id,
+                        "origin_reply_to": msg.message_id or "",
+                        "origin_session_id": controller.dir.name,
+                        "handback": "always",
+                    }
+                    spawn_kwargs = {k: v for k, v in optional_spawn_kwargs.items() if _accepts_kwarg(spawn_fn, k)}
+                    try:
+                        spawn_res = spawn_fn(worker_prompt, **spawn_kwargs)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Busy spawn_worker failed (%s): %s",
+                            type(exc).__name__,
+                            asst_providers.redact_error_text(str(exc), limit=120),
+                        )
+                        route, ack_text, reply_text = "defer", "", ""
+                    else:
+                        spawned_title = (
+                            str(spawn_res.get("title") or "") if isinstance(spawn_res, dict) else ""
+                        ) or worker_title
+                        final_reply = reply_text or ack_text
+                        if not final_reply or (last_reply and final_reply.strip() == last_reply.strip()):
+                            final_reply = triage.default_spawn_worker_ack(
+                                raw_text,
+                                worker_title=spawned_title,
+                                previous_reply=last_reply,
+                            )
+                        self._send_reply(adapter, msg, final_reply)
+                        if reacted_ok:
+                            self._remove_thinking_reaction(
+                                adapter, msg.chat_id, msg.message_id, thinking_emoji, thinking_rid
+                            )
+                        if cur_stream is not None:
+                            cur_stream.record_busy_exchange(triage_text, final_reply, "spawn_worker")
+                        rec_fn = getattr(controller, "record_side_exchange", None)
+                        if callable(rec_fn):
+                            try:
+                                rec_fn(triage_text, final_reply, source=f"gateway:{msg.platform}")
+                            except Exception:  # noqa: BLE001
+                                pass
+                        return
+                else:
+                    logger.warning("Busy spawn_worker degraded to defer (prompt_present=%s)", bool(worker_prompt))
+                    route, ack_text, reply_text = "defer", "", ""
+
             still_busy = bool(getattr(controller, "busy", False))
             stream: _DeliveryStream | None = None
             created = False
@@ -2250,6 +2722,7 @@ class GatewayManager:
                     msg.chat_id,
                     msg.message_id or None,
                     force_new=(not still_busy),
+                    is_peer_bot=is_peer_bot,
                 )
 
             send_mode = "queue" if (route == "defer" and still_busy) else "steer"
@@ -2289,6 +2762,7 @@ class GatewayManager:
                             msg.chat_id,
                             msg.message_id or None,
                             force_new=True,
+                            is_peer_bot=is_peer_bot,
                         )
                 if reacted_ok and stream is not None and msg.message_id:
                     stream.track_thinking_reaction(msg.message_id, thinking_rid)
@@ -2343,8 +2817,10 @@ class GatewayManager:
         raw_text: str,
         images: list[tuple[str, bytes]],
         file_notes: list[str],
+        from_busy_burst: bool = False,
     ) -> dict[str, Any]:
         key = (controller.dir.name, msg.platform, msg.chat_id)
+        burst_key = (msg.platform, msg.chat_id, msg.sender_id)
         with self._lock:
             existing_stream = self._deliveries.get(key)
         is_busy = bool(getattr(controller, "busy", False))
@@ -2359,9 +2835,16 @@ class GatewayManager:
         snap_side_exchanges = list(ctx.get("recent_side_exchanges") or ())
 
         is_peer_bot = bool(getattr(msg, "is_bot", False))
+        is_natural_interrupt = not is_peer_bot and triage.is_natural_interrupt_request(raw_text)
+        if is_natural_interrupt and not from_busy_burst:
+            self._cancel_busy_burst(burst_key)
         is_fast_human_busy = (
             not is_peer_bot
-            and (triage.is_pure_status_query(raw_text) or bool(triage.classify_meta_communication(raw_text)))
+            and (
+                is_natural_interrupt
+                or triage.is_pure_status_query(raw_text)
+                or bool(triage.classify_meta_communication(raw_text))
+            )
         )
         has_triage_backend = (getattr(controller, "agent", None) is not None or self._triage_fn is not None)
         should_triage = (
@@ -2376,6 +2859,55 @@ class GatewayManager:
                 or is_fast_human_busy
             )
         )
+        if should_triage and not from_busy_burst:
+            eff_debounce = self._resolve_debounce_s(msg.platform)
+            busy_window = min(eff_debounce, _DEFAULT_DEBOUNCE_S) if eff_debounce > 0.0 else 0.0
+            can_busy_coalesce = (
+                busy_window > 0.0
+                and not is_peer_bot
+                and not images
+                and not file_notes
+                and len(raw_text) < _DEBOUNCE_MAX_TEXT_LEN
+                and not is_natural_interrupt
+                and not self._closed
+            )
+            if can_busy_coalesce:
+                with self._burst_lock:
+                    if not self._closed:
+                        entry = self._busy_bursts.get(burst_key)
+                        if entry is not None:
+                            old_timer = entry.get("timer")
+                            if old_timer is not None:
+                                old_timer.cancel()
+                            entry["texts"].append(raw_text)
+                            entry["latest_msg"] = msg
+                            entry["controller"] = controller
+                            entry["adapter"] = adapter
+                        else:
+                            entry = {
+                                "texts": [raw_text],
+                                "latest_msg": msg,
+                                "controller": controller,
+                                "adapter": adapter,
+                                "timer": None,
+                                "gen": 0,
+                            }
+                            self._busy_bursts[burst_key] = entry
+                        self._busy_burst_gen += 1
+                        gen = self._busy_burst_gen
+                        entry["gen"] = gen
+                        timer = threading.Timer(busy_window, self._flush_busy_burst, args=(burst_key, gen))
+                        timer.daemon = True
+                        entry["timer"] = timer
+                        timer.start()
+                        return {"status": "coalescing", "session_id": controller.dir.name, "async": True}
+        if not from_busy_burst and not is_peer_bot and not is_natural_interrupt:
+            prev_busy = self._cancel_busy_burst(burst_key)
+            if prev_busy and prev_busy.get("texts"):
+                prefix = "\n".join(prev_busy["texts"])
+                raw_text = f"{prefix}\n{raw_text}" if raw_text else prefix
+                text = f"{prefix}\n\n{text}" if file_notes else raw_text
+
         if should_triage:
             reacted_ok, thinking_emoji, thinking_rid = self._add_thinking_reaction(
                 adapter, msg.chat_id, msg.message_id
@@ -2412,6 +2944,7 @@ class GatewayManager:
                 adapter,
                 msg.chat_id,
                 msg.message_id or None,
+                is_peer_bot=is_peer_bot,
             )
             created_stream = active_stream if created else None
 
