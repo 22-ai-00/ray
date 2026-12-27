@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import builtins
 import hashlib
 import http.server
 import json
@@ -22,6 +23,23 @@ from freehand.gateway import service as gw_service
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SH = REPO_ROOT / "install.sh"
 INSTALL_PS1 = REPO_ROOT / "install.ps1"
+
+
+def _next_version(offset: int = 1) -> str:
+    parts = [int(p) for p in RAY_VERSION.split(".")]
+    parts[-1] += offset
+    return ".".join(str(p) for p in parts)
+
+
+def _block_tomllib(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_import = builtins.__import__
+
+    def fake_import(name, globals=None, locals=None, fromlist=(), level=0):  # noqa: A002
+        if name == "tomllib":
+            raise ImportError("simulated Python 3.10 without tomllib")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
 
 
 def _build_test_wheel(whl_path: Path, version: str, *, marker: str = "ok") -> str:
@@ -158,24 +176,30 @@ class _ReleaseServer:
 
 
 def test_fixed_path_wheel_receipt_upgrades_with_sha256_and_no_cache(tmp_path, monkeypatch, capsys):
-    whl = tmp_path / "build" / "freehand_ai-0.2.29-py3-none-any.whl"
+    next_ver = _next_version()
+    next_tag = f"v{next_ver}"
+    wheel_name = f"freehand_ai-{next_ver}-py3-none-any.whl"
+    whl = tmp_path / "build" / wheel_name
     whl.parent.mkdir()
-    digest = _build_test_wheel(whl, "0.2.29")
-    sums = f"{digest}  freehand_ai-0.2.29-py3-none-any.whl\n"
+    digest = _build_test_wheel(whl, next_ver)
+    sums = f"{digest}  {wheel_name}\n"
 
-    srv = _ReleaseServer(latest_tag="v0.2.29", wheel_bytes=whl.read_bytes(), sums_text=sums)
+    srv = _ReleaseServer(latest_tag=next_tag, wheel_bytes=whl.read_bytes(), sums_text=sums)
     base = srv.start()
     try:
         _setup_fake_uv_tool(
             tmp_path,
             monkeypatch,
             '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"], '
-            'path = "/opt/ray/freehand_ai-0.2.28-py3-none-any.whl" }]\n',
+            f'path = "/opt/ray/freehand_ai-{RAY_VERSION}-py3-none-any.whl" }}]\n'
+            'python = ">=3.11"\n',
         )
         monkeypatch.setattr(cli, "UPDATE_GITHUB_BASE", base)
         monkeypatch.setattr(cli, "UPDATE_API_BASE", base)
         monkeypatch.delenv("RAY_GITHUB_REPO", raising=False)
         monkeypatch.delenv("FREEHAND_UPDATE_REPO", raising=False)
+        monkeypatch.delenv("RAY_GITHUB_BASE_URL", raising=False)
+        monkeypatch.delenv("RAY_GITHUB_API_BASE", raising=False)
 
         monkeypatch.setattr(
             cli.shutil,
@@ -200,15 +224,14 @@ def test_fixed_path_wheel_receipt_upgrades_with_sha256_and_no_cache(tmp_path, mo
         rc = cli.main(["update"])
         assert rc == 0
         out = capsys.readouterr().out
-        assert "Updated Ray to v0.2.29" in out
+        assert f"Updated Ray to {next_tag}" in out
         assert "method: wheel" in out
         assert len(recorded_cmds) == 1
         cmd = recorded_cmds[0]
-        assert cmd[:5] == ["uv", "tool", "install", "--force", "--reinstall"]
-        assert "--no-cache" in cmd
+        assert cmd[:8] == ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", "--python", ">=3.11"]
         assert "upgrade" not in cmd
         assert "git" not in " ".join(cmd)
-        assert cmd[-1].endswith("freehand_ai-0.2.29-py3-none-any.whl[all]")
+        assert cmd[-1].endswith(f"{wheel_name}[all]")
         assert not any("/repos/" in p for p in srv.requests)
         # Temp download directory must be cleaned up after completion.
         assert not installed_wheel_paths[0].parent.exists()
@@ -217,12 +240,15 @@ def test_fixed_path_wheel_receipt_upgrades_with_sha256_and_no_cache(tmp_path, mo
 
 
 def test_update_post_install_version_mismatch_fails(tmp_path, monkeypatch, capsys):
-    whl = tmp_path / "freehand_ai-0.2.29-py3-none-any.whl"
-    digest = _build_test_wheel(whl, "0.2.29")
+    next_ver = _next_version()
+    next_tag = f"v{next_ver}"
+    wheel_name = f"freehand_ai-{next_ver}-py3-none-any.whl"
+    whl = tmp_path / wheel_name
+    digest = _build_test_wheel(whl, next_ver)
     srv = _ReleaseServer(
-        latest_tag="v0.2.29",
+        latest_tag=next_tag,
         wheel_bytes=whl.read_bytes(),
-        sums_text=f"{digest}  freehand_ai-0.2.29-py3-none-any.whl\n",
+        sums_text=f"{digest}  {wheel_name}\n",
     )
     base = srv.start()
     try:
@@ -241,7 +267,7 @@ def test_update_post_install_version_mismatch_fails(tmp_path, monkeypatch, capsy
             lambda cmd, **kw: (
                 SimpleNamespace(returncode=0, stdout=str(tmp_path / "bin"), stderr="")
                 if "dir" in cmd
-                else SimpleNamespace(returncode=0, stdout="ray 0.2.28 (freehand 0.1.6)\n", stderr="")
+                else SimpleNamespace(returncode=0, stdout=f"ray {RAY_VERSION} (freehand 0.1.6)\n", stderr="")
             ),
         )
         bin_dir = tmp_path / "bin"
@@ -254,15 +280,18 @@ def test_update_post_install_version_mismatch_fails(tmp_path, monkeypatch, capsy
         assert rc == 1
         err = capsys.readouterr().err
         assert "mismatch" in err.lower()
-        assert "0.2.29" in err and "0.2.28" in err
+        assert next_ver in err and RAY_VERSION in err
     finally:
         srv.close()
 
 
 def test_sha256_mismatch_and_missing_entry_abort_before_install(tmp_path, monkeypatch, capsys):
-    whl = tmp_path / "freehand_ai-0.2.29-py3-none-any.whl"
-    _build_test_wheel(whl, "0.2.29")
-    bad_sums = ("0" * 64) + "  freehand_ai-0.2.29-py3-none-any.whl\n"
+    next_ver = _next_version()
+    next_tag = f"v{next_ver}"
+    wheel_name = f"freehand_ai-{next_ver}-py3-none-any.whl"
+    whl = tmp_path / wheel_name
+    _build_test_wheel(whl, next_ver)
+    bad_sums = ("0" * 64) + f"  {wheel_name}\n"
     missing_sums = ("a" * 64) + "  other-file.whl\n"
     real_mkdtemp = cli.tempfile.mkdtemp
 
@@ -272,7 +301,7 @@ def test_sha256_mismatch_and_missing_entry_abort_before_install(tmp_path, monkey
         ("missing_file", "", 404, "SHA256SUMS.txt"),
     ):
         srv = _ReleaseServer(
-            latest_tag="v0.2.29",
+            latest_tag=next_tag,
             wheel_bytes=whl.read_bytes(),
             sums_text=sums_text,
             sums_status=sums_status,
@@ -354,7 +383,9 @@ def test_up_to_date_noop_vs_force_and_version_flag(tmp_path, monkeypatch, capsys
 
 
 def test_check_and_check_json_api_fallback_and_repo_override(tmp_path, monkeypatch, capsys):
-    srv = _ReleaseServer(repo="example-org/custom-ray", latest_tag="v0.2.30", redirect_mode="bad_location")
+    next_ver = _next_version(2)
+    next_tag = f"v{next_ver}"
+    srv = _ReleaseServer(repo="example-org/custom-ray", latest_tag=next_tag, redirect_mode="bad_location")
     base = srv.start()
     try:
         _setup_fake_uv_tool(
@@ -375,10 +406,10 @@ def test_check_and_check_json_api_fallback_and_repo_override(tmp_path, monkeypat
         assert rc == 0
         payload = json.loads(capsys.readouterr().out)
         assert payload["current"] == RAY_VERSION
-        assert payload["latest"] == "0.2.30"
-        assert payload["tag"] == "v0.2.30"
+        assert payload["latest"] == next_ver
+        assert payload["tag"] == next_tag
         assert payload["update_available"] is True
-        assert payload["release_url"] == f"{base}/example-org/custom-ray/releases/tag/v0.2.30"
+        assert payload["release_url"] == f"{base}/example-org/custom-ray/releases/tag/{next_tag}"
         assert payload["repo"] == "example-org/custom-ray"
         assert any("/example-org/custom-ray/releases/latest" in p for p in srv.requests)
         assert any("/repos/example-org/custom-ray/releases/latest" in p for p in srv.requests)
@@ -390,7 +421,7 @@ def test_check_and_check_json_api_fallback_and_repo_override(tmp_path, monkeypat
         rc_txt = cli.main(["update", "--check"])
         assert rc_txt == 0
         out = capsys.readouterr().out
-        assert "v0.2.30" in out
+        assert next_tag in out
         assert "Update available" in out
     finally:
         srv.close()
@@ -474,13 +505,16 @@ def test_network_error_fails_nonzero_with_proxy_hint_and_cidr_no_proxy(tmp_path,
 
 
 def test_wheel_404_git_fallback_and_missing_git_failure(tmp_path, monkeypatch, capsys):
-    srv = _ReleaseServer(latest_tag="v0.2.29", wheel_status=404)
+    next_ver = _next_version()
+    next_tag = f"v{next_ver}"
+    srv = _ReleaseServer(latest_tag=next_tag, wheel_status=404)
     base = srv.start()
     try:
         _setup_fake_uv_tool(
             tmp_path,
             monkeypatch,
-            '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"], path = "/opt/old.whl" }]\n',
+            '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"], path = "/opt/old.whl" }]\n'
+            'python = ">=3.11"\n',
         )
         monkeypatch.setattr(cli, "UPDATE_GITHUB_BASE", base)
         monkeypatch.setattr(cli, "UPDATE_API_BASE", base)
@@ -496,7 +530,7 @@ def test_wheel_404_git_fallback_and_missing_git_failure(tmp_path, monkeypatch, c
         assert cli.main(["update"]) == 1
         assert "git is not installed" in capsys.readouterr().err
 
-        # With git: falls back to git+...@v0.2.29 with --no-cache.
+        # With git: falls back to git+...@<next_tag> with --no-cache and preserved --python.
         calls: list[list[str]] = []
         monkeypatch.setattr(
             cli.shutil,
@@ -506,20 +540,23 @@ def test_wheel_404_git_fallback_and_missing_git_failure(tmp_path, monkeypatch, c
         monkeypatch.setattr(cli.subprocess, "call", lambda cmd, **kw: (calls.append(list(cmd)) or 0))
         assert cli.main(["update"]) == 0
         assert len(calls) == 1
-        assert "--no-cache" in calls[0]
-        assert calls[0][-1] == f"freehand-ai[all] @ git+{base}/22-ai-00/ray.git@v0.2.29"
+        assert calls[0][:8] == ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", "--python", ">=3.11"]
+        assert calls[0][-1] == f"freehand-ai[all] @ git+{base}/22-ai-00/ray.git@{next_tag}"
         assert "method: git_fallback" in capsys.readouterr().out
     finally:
         srv.close()
 
 
 def test_linux_systemd_safe_update_receives_cleanup_paths_for_detached_wheel(tmp_path, monkeypatch, capsys):
-    whl = tmp_path / "freehand_ai-0.2.29-py3-none-any.whl"
-    digest = _build_test_wheel(whl, "0.2.29")
+    next_ver = _next_version()
+    next_tag = f"v{next_ver}"
+    wheel_name = f"freehand_ai-{next_ver}-py3-none-any.whl"
+    whl = tmp_path / wheel_name
+    digest = _build_test_wheel(whl, next_ver)
     srv = _ReleaseServer(
-        latest_tag="v0.2.29",
+        latest_tag=next_tag,
         wheel_bytes=whl.read_bytes(),
-        sums_text=f"{digest}  freehand_ai-0.2.29-py3-none-any.whl\n",
+        sums_text=f"{digest}  {wheel_name}\n",
     )
     base = srv.start()
     try:
@@ -579,6 +616,94 @@ def test_linux_systemd_safe_update_receives_cleanup_paths_for_detached_wheel(tmp
         assert script.startswith("trap ") and "rm -rf -- /tmp/ray-update-x" in script and " EXIT" in script
     finally:
         srv.close()
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+@pytest.mark.parametrize(
+    ("label", "receipt_text", "expected_extras"),
+    [
+        (
+            "git_receipt",
+            '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"], '
+            'git = "https://github.com/22-ai-00/ray.git" }]\npython = ">=3.11"\n',
+            "all",
+        ),
+        (
+            "bare_receipt",
+            '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["feishu"] }]\npython = ">=3.11"\n',
+            "feishu",
+        ),
+        (
+            "wheel_receipt",
+            '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"], '
+            'path = "/opt/ray/old.whl" }]\npython = ">=3.11"\n',
+            "all",
+        ),
+    ],
+)
+def test_uv_receipts_route_wheel_first_preserving_extras_python_and_spaced_tmpdir(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    use_fallback,
+    label,
+    receipt_text,
+    expected_extras,
+):
+    if use_fallback:
+        _block_tomllib(monkeypatch)
+    next_ver = _next_version()
+    next_tag = f"v{next_ver}"
+    wheel_name = f"freehand_ai-{next_ver}-py3-none-any.whl"
+    whl = tmp_path / wheel_name
+    digest = _build_test_wheel(whl, next_ver)
+    srv = _ReleaseServer(
+        latest_tag=next_tag,
+        wheel_bytes=whl.read_bytes(),
+        sums_text=f"{digest}  {wheel_name}\n",
+    )
+    base = srv.start()
+    try:
+        sub_tmp = tmp_path / f"{label}-{use_fallback}"
+        _setup_fake_uv_tool(sub_tmp, monkeypatch, receipt_text)
+        spaced_tmp = sub_tmp / "ray update tmp"
+        spaced_tmp.mkdir(parents=True)
+        monkeypatch.setenv("TMPDIR", str(spaced_tmp))
+        monkeypatch.setattr(cli.tempfile, "tempdir", None)
+        monkeypatch.setenv("RAY_GITHUB_BASE_URL", base)
+        monkeypatch.setenv("RAY_GITHUB_API_BASE", base)
+        monkeypatch.delenv("RAY_GITHUB_REPO", raising=False)
+        monkeypatch.delenv("FREEHAND_UPDATE_REPO", raising=False)
+        monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/uv" if name == "uv" else None)
+        calls: list[list[str]] = []
+        monkeypatch.setattr(cli.subprocess, "call", lambda cmd, **kw: (calls.append(list(cmd)) or 0))
+        monkeypatch.setattr(cli, "_verify_installed_version", lambda ver, **kw: ver)
+
+        rc = cli.main(["update"])
+        assert rc == 0
+        capsys.readouterr()
+        assert len(calls) == 1
+        cmd = calls[0]
+        assert cmd[:8] == ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", "--python", ">=3.11"]
+        assert "upgrade" not in cmd
+        assert "git+" not in cmd[-1]
+        assert "ray update tmp" in cmd[-1]
+        assert cmd[-1].endswith(f"{wheel_name}[{expected_extras}]")
+    finally:
+        srv.close()
+
+
+def test_update_command_preserves_python_constraint(tmp_path):
+    pkg = tmp_path / "lib" / "python3.12" / "site-packages" / "freehand" / "__init__.py"
+    pkg.parent.mkdir(parents=True)
+    (tmp_path / "uv-receipt.toml").write_text(
+        '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"], path = "/opt/old.whl" }]\n'
+        'python = ">=3.11"\n',
+        encoding="utf-8",
+    )
+    assert cli.update_command(tmp_path, pkg, wheel_path="/opt/new.whl") == [
+        "uv", "tool", "install", "--force", "--reinstall", "--no-cache", "--python", ">=3.11", "/opt/new.whl[all]",
+    ]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="install.sh is for macOS and Linux")
@@ -708,6 +833,7 @@ def test_install_ps1_pure_ascii_no_bom_and_wheel_first_tokens():
         "Get-FileHash",
         "-Algorithm SHA256",
         "--no-cache",
+        "AbsoluteUri",
         "RAY_GITHUB_REPO",
         "FREEHAND_UPDATE_REPO",
         "HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY",

@@ -750,7 +750,13 @@ param(
                     throw (Format-RayProxyHint 'error: failed to download SHA256SUMS.txt; aborting before install' "HTTP ${sumsStatus} from ${sumsUrl}")
                 }
                 Assert-RayWheelSha256 $wheelPath $sumsPath $wheelName
-                $wheelSpec = "${wheelPath}${ExtraSuffix}"
+                $wheelFullPath = [System.IO.Path]::GetFullPath($wheelPath)
+                if (-not [string]::IsNullOrWhiteSpace($Extra)) {
+                    $wheelUri = ([System.Uri]$wheelFullPath).AbsoluteUri
+                    $wheelSpec = "${DistName}[${Extra}] @ ${wheelUri}"
+                } else {
+                    $wheelSpec = $wheelFullPath
+                }
                 $UvArgs = @('tool', 'install', '--force', '--reinstall', '--no-cache', '--python', $PythonSpec, $wheelSpec)
             }
 

@@ -3716,8 +3716,18 @@ def _extract_inline_tables(array_body: str) -> list[dict[str, Any]]:
     return tables
 
 
-def _parse_uv_receipt_fallback(text: str) -> list[dict[str, Any]]:
+def _clean_uv_python_spec(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    spec = value.strip()
+    if not spec or any(ch in spec for ch in ("\r", "\n", "\x00")):
+        return None
+    return spec
+
+
+def _parse_uv_receipt_fallback_meta(text: str) -> tuple[list[dict[str, Any]], str | None]:
     requirements: list[dict[str, Any]] = []
+    python_spec: str | None = None
     section = ""
     current_req: dict[str, Any] | None = None
     in_reqs_array = False
@@ -3775,7 +3785,9 @@ def _parse_uv_receipt_fallback(text: str) -> list[dict[str, Any]]:
         key, val = line.split("=", 1)
         clean_key = key.strip()
         clean_val = val.strip()
-        if section == "tool" and clean_key == "requirements" and clean_val.startswith("["):
+        if section == "tool" and clean_key == "python":
+            python_spec = _clean_uv_python_spec(_parse_toml_value(clean_val))
+        elif section == "tool" and clean_key == "requirements" and clean_val.startswith("["):
             quote = ""
             escaped = False
             depth = 0
@@ -3806,16 +3818,21 @@ def _parse_uv_receipt_fallback(text: str) -> list[dict[str, Any]]:
 
     if current_req is not None:
         requirements.append(current_req)
-    return requirements
+    return requirements, python_spec
 
 
-def _read_uv_receipt_requirements(receipt_path: Path) -> list[dict[str, Any]]:
+def _parse_uv_receipt_fallback(text: str) -> list[dict[str, Any]]:
+    reqs, _python_spec = _parse_uv_receipt_fallback_meta(text)
+    return reqs
+
+
+def _read_uv_receipt(receipt_path: Path) -> tuple[list[dict[str, Any]], str | None]:
     try:
         text = receipt_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return []
+        return [], None
     if not text.strip():
-        return []
+        return [], None
     try:
         import tomllib  # type: ignore[import-not-found]
     except ImportError:
@@ -3824,13 +3841,20 @@ def _read_uv_receipt_requirements(receipt_path: Path) -> list[dict[str, Any]]:
         try:
             data = tomllib.loads(text)
         except ValueError:
-            return []
+            return [], None
         tool_sec = data.get("tool") if isinstance(data, dict) else None
-        raw_reqs = tool_sec.get("requirements") if isinstance(tool_sec, dict) else None
-        if isinstance(raw_reqs, list):
-            return [dict(item) for item in raw_reqs if isinstance(item, dict)]
-        return []
-    return _parse_uv_receipt_fallback(text)
+        if not isinstance(tool_sec, dict):
+            return [], None
+        raw_reqs = tool_sec.get("requirements")
+        reqs = [dict(item) for item in raw_reqs if isinstance(item, dict)] if isinstance(raw_reqs, list) else []
+        python_spec = _clean_uv_python_spec(tool_sec.get("python"))
+        return reqs, python_spec
+    return _parse_uv_receipt_fallback_meta(text)
+
+
+def _read_uv_receipt_requirements(receipt_path: Path) -> list[dict[str, Any]]:
+    reqs, _python_spec = _read_uv_receipt(receipt_path)
+    return reqs
 
 
 DEFAULT_UPDATE_REPO = "22-ai-00/ray"
@@ -3870,6 +3894,17 @@ class _UpdateNetworkError(_UpdateError):
 
 class _UpdateVerifyError(_UpdateError):
     """Integrity or post-install version verification error."""
+
+
+def _resolve_update_bases() -> tuple[str, str]:
+    raw_gh = str(os.environ.get("RAY_GITHUB_BASE_URL") or "").strip()
+    raw_api = str(os.environ.get("RAY_GITHUB_API_BASE") or "").strip()
+    gh_base = raw_gh.rstrip("/") if raw_gh else UPDATE_GITHUB_BASE.rstrip("/")
+    api_base = raw_api.rstrip("/") if raw_api else UPDATE_API_BASE.rstrip("/")
+    for name, val in (("RAY_GITHUB_BASE_URL", gh_base), ("RAY_GITHUB_API_BASE", api_base)):
+        if not val.startswith(("https://", "http://")):
+            raise ValueError(f"Invalid {name}: {val!r} (expected http:// or https:// URL).")
+    return gh_base, api_base
 
 
 def _resolve_update_repo() -> str:
@@ -4093,8 +4128,9 @@ def _resolve_latest_release(
     """Resolve the latest GitHub Release tag via /releases/latest redirect, falling back to the REST API."""
     import urllib.parse
 
-    gh_base = (github_base or UPDATE_GITHUB_BASE).rstrip("/")
-    ap_base = (api_base or UPDATE_API_BASE).rstrip("/")
+    default_gh, default_api = _resolve_update_bases()
+    gh_base = (github_base or default_gh).rstrip("/")
+    ap_base = (api_base or default_api).rstrip("/")
     latest_url = f"{gh_base}/{repo}/releases/latest"
     redirect_err = ""
 
@@ -4333,8 +4369,10 @@ def _inspect_install_source(
     receipt_path = prefix / "uv-receipt.toml"
     if receipt_path.exists():
         accepted = {_normalize_dist_name(DIST), "freehand"}
+        receipt_reqs, python_spec = _read_uv_receipt(receipt_path)
+        python_args = ["--python", python_spec] if python_spec else []
         matched_req: dict[str, Any] | None = None
-        for req in _read_uv_receipt_requirements(receipt_path):
+        for req in receipt_reqs:
             if _normalize_dist_name(str(req.get("name") or "")) in accepted:
                 matched_req = req
                 break
@@ -4349,8 +4387,9 @@ def _inspect_install_source(
                 return {
                     "mode": "editable",
                     "extras": extras,
+                    "python": python_spec,
                     "path": clean_dir,
-                    "cmd": ["uv", "tool", "install", "--force", "--reinstall", "--editable",
+                    "cmd": ["uv", "tool", "install", "--force", "--reinstall", *python_args, "--editable",
                             f"{clean_dir}{extras_suffix}"],
                 }
 
@@ -4359,13 +4398,14 @@ def _inspect_install_source(
                 src_dir = dir_val.strip()
                 clean_dir = src_dir.rstrip("/\\") or src_dir
                 is_edit = editable_val is True
-                cmd = ["uv", "tool", "install", "--force", "--reinstall"]
+                cmd = ["uv", "tool", "install", "--force", "--reinstall", *python_args]
                 if is_edit:
                     cmd.append("--editable")
                 cmd.append(f"{clean_dir}{extras_suffix}")
                 return {
                     "mode": "editable" if is_edit else "local_dir",
                     "extras": extras,
+                    "python": python_spec,
                     "path": clean_dir,
                     "cmd": cmd,
                 }
@@ -4375,6 +4415,7 @@ def _inspect_install_source(
                 return {
                     "mode": "uv_release",
                     "extras": extras,
+                    "python": python_spec,
                     "receipt_path": raw_path,
                     "cmd": None,
                 }
@@ -4394,13 +4435,14 @@ def _inspect_install_source(
                     return {
                         "mode": "uv_git",
                         "extras": extras,
+                        "python": python_spec,
                         "receipt_git": git_spec,
-                        "cmd": ["uv", "tool", "install", "--force", "--reinstall", target],
+                        "cmd": ["uv", "tool", "install", "--force", "--reinstall", *python_args, target],
                     }
 
         if _direct_url_is_editable(package_file):
-            return {"mode": "editable", "extras": extras, "cmd": None}
-        return {"mode": "uv_release", "extras": extras, "cmd": None}
+            return {"mode": "editable", "extras": extras, "python": python_spec, "cmd": None}
+        return {"mode": "uv_release", "extras": extras, "python": python_spec, "cmd": None}
 
     if _direct_url_is_editable(package_file):
         return {"mode": "editable", "extras": [], "cmd": None}
@@ -4430,10 +4472,13 @@ def update_command(
     # Never fall back to PyPI `uv tool upgrade freehand-ai` (PyPI only hosts old 0.2.0).
     extras = list(info.get("extras") or [])
     extras_suffix = f"[{','.join(extras)}]" if extras else ""
+    python_spec = str(info.get("python") or "").strip()
+    python_args = ["--python", python_spec] if python_spec else []
     if wheel_path is not None:
-        return ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", f"{wheel_path}{extras_suffix}"]
+        return ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", *python_args,
+                f"{wheel_path}{extras_suffix}"]
     target = f"{DIST}{extras_suffix} @ {SOURCE}" if extras else SOURCE
-    return ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", target]
+    return ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", *python_args, target]
 
 
 def _emit_update_json(payload: dict[str, Any]) -> None:
@@ -4588,6 +4633,7 @@ def cmd_update(args: argparse.Namespace | None) -> int:
 
     try:
         repo = _resolve_update_repo()
+        gh_base, api_base = _resolve_update_bases()
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -4599,7 +4645,6 @@ def cmd_update(args: argparse.Namespace | None) -> int:
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 2
-        gh_base = UPDATE_GITHUB_BASE.rstrip("/")
         target_release = {
             "tag": tag,
             "version": ver,
@@ -4615,7 +4660,7 @@ def cmd_update(args: argparse.Namespace | None) -> int:
     if check_only:
         if target_release is None:
             try:
-                target_release = _resolve_latest_release(repo)
+                target_release = _resolve_latest_release(repo, github_base=gh_base, api_base=api_base)
             except _UpdateError as exc:
                 print(str(exc), file=sys.stderr)
                 return 1
@@ -4680,7 +4725,7 @@ def cmd_update(args: argparse.Namespace | None) -> int:
                 )
             print(f"Close running Freehand sessions, then run in PowerShell:\n  {command}")
             return 0
-        ps_url = f"{UPDATE_GITHUB_BASE.rstrip('/')}/{repo}/releases/latest/download/install.ps1"
+        ps_url = f"{gh_base}/{repo}/releases/latest/download/install.ps1"
         ver_flag = f" -Version {target_release['tag']}" if target_release else ""
         print(
             "Close running Freehand sessions, then run in PowerShell:\n"
@@ -4702,7 +4747,7 @@ def cmd_update(args: argparse.Namespace | None) -> int:
 
     if target_release is None:
         try:
-            target_release = _resolve_latest_release(repo)
+            target_release = _resolve_latest_release(repo, github_base=gh_base, api_base=api_base)
         except _UpdateError as exc:
             print(str(exc), file=sys.stderr)
             return 1
@@ -4730,7 +4775,8 @@ def cmd_update(args: argparse.Namespace | None) -> int:
 
     extras = list(install_info.get("extras") or [])
     extras_suffix = f"[{','.join(extras)}]" if extras else ""
-    gh_base = UPDATE_GITHUB_BASE.rstrip("/")
+    python_spec = str(install_info.get("python") or "").strip()
+    python_args = ["--python", python_spec] if python_spec else []
     wheel_name = f"{_normalize_dist_name(DIST).replace('-', '_')}-{target_ver}-py3-none-any.whl"
     wheel_url = f"{gh_base}/{repo}/releases/download/{target_tag}/{wheel_name}"
     sums_url = f"{gh_base}/{repo}/releases/download/{target_tag}/SHA256SUMS.txt"
@@ -4760,7 +4806,7 @@ def cmd_update(args: argparse.Namespace | None) -> int:
                 return 1
             git_spec = f"git+{gh_base}/{repo}.git@{target_tag}"
             git_target = f"{DIST}{extras_suffix} @ {git_spec}" if extras else git_spec
-            install_cmd = ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", git_target]
+            install_cmd = ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", *python_args, git_target]
             install_method = "git_fallback"
             cleanup_list: list[Path] | None = None
             if not as_json:
@@ -4800,7 +4846,7 @@ def cmd_update(args: argparse.Namespace | None) -> int:
             except (UnicodeDecodeError, _UpdateVerifyError) as exc:
                 print(f"Checksum verification failed; aborting before install: {exc}", file=sys.stderr)
                 return 1
-            install_cmd = ["uv", "tool", "install", "--force", "--reinstall", "--no-cache",
+            install_cmd = ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", *python_args,
                            f"{wheel_path}{extras_suffix}"]
             install_method = "wheel"
             cleanup_list = [tmp_dir]
