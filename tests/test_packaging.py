@@ -131,7 +131,9 @@ def test_update_uses_the_installer(tmp_path):
     (tmp_path / "pipx_metadata.json").write_text("{}")
     assert cli.update_command(tmp_path, pkg) == ["pipx", "upgrade", "freehand-ai"]
     (tmp_path / "uv-receipt.toml").write_text("")
-    assert cli.update_command(tmp_path, pkg) == ["uv", "tool", "upgrade", "freehand-ai"]
+    assert cli.update_command(tmp_path, pkg) == [
+        "uv", "tool", "install", "--force", "--reinstall", "--no-cache", cli.SOURCE,
+    ]
     assert cli.update_command(tmp_path, Path(freehand.__file__)) is None     # this source checkout
 
 
@@ -166,24 +168,30 @@ def test_install_sh_builds_from_the_github_source_unless_told_otherwise(tmp_path
     uv = fake / "uv"
     uv.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\n[ "$1 $2" = "tool dir" ] && echo "{tmp_path}"\nexit 0\n')
     uv.chmod(0o755)
+    git = fake / "git"
+    git.write_text("#!/bin/sh\nexit 0\n")
+    git.chmod(0o755)
     script = Path(__file__).resolve().parents[1] / "install.sh"
     env = {k: v for k, v in os.environ.items() if k != "FREEHAND_INSTALL_SPEC"}
     run = lambda *args, **extra: subprocess.run(["/bin/sh", str(script), *args], capture_output=True, text=True,
                                                 check=True, env={**env, "PATH": f"{fake}:/usr/bin:/bin", **extra})
-    run("--github")
+    gh_dry = run("--dry-run", "--github")
+    assert "SHA256SUMS.txt" in gh_dry.stdout and "--no-cache" in gh_dry.stdout
+    assert "freehand_ai-<ver>-py3-none-any.whl[all]" in gh_dry.stdout
+    run("--github", "--ref", "main")
     assert (
-        "tool install --force --python >=3.11 freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git"
+        "tool install --force --python >=3.11 freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git@main"
         in log.read_text()
     )
     log.unlink()
-    run("--github", "--feishu")
+    run("--github", "--ref", "main", "--feishu")
     assert (
-        "tool install --force --python >=3.11 freehand-ai[feishu] @ git+https://github.com/22-ai-00/ray.git"
+        "tool install --force --python >=3.11 freehand-ai[feishu] @ git+https://github.com/22-ai-00/ray.git@main"
         in log.read_text()
     )
     log.unlink()
-    run("--github", "--no-channels")
-    assert "tool install --force --python >=3.11 git+https://github.com/22-ai-00/ray.git" in log.read_text()
+    run("--github", "--ref", "main", "--no-channels")
+    assert "tool install --force --python >=3.11 git+https://github.com/22-ai-00/ray.git@main" in log.read_text()
     log.unlink()
     run(FREEHAND_INSTALL_SPEC=str(tmp_path / "checkout"))
     assert f"tool install --force --python >=3.11 {tmp_path / 'checkout'}[all]" in log.read_text()
@@ -261,9 +269,11 @@ def test_windows_update_respects_installer_without_replacing_a_running_exe(tmp_p
     monkeypatch.setattr(cli.subprocess, "call", lambda *a, **k: pytest.fail("must wait for freehand.exe to exit"))
     assert cli.cmd_update(None) == 0
     message = capsys.readouterr().out
-    expected = {"uv": "uv tool upgrade freehand-ai", "pipx": "pipx upgrade freehand-ai",
+    expected = {"uv": "install.ps1", "pipx": "pipx upgrade freehand-ai",
                 "pip": r"& 'C:\User''s Files\python.exe' -m pip install --upgrade freehand-ai",
                 "source": "git pull", "checkout": r".\install.ps1", "desktop": "Desktop"}
+    if installer == "uv":
+        assert "uv tool upgrade freehand-ai" not in message and "-Upgrade" in message
     if installer == "checkout":
         assert "upgrade" not in message and "file:///" not in message
     assert expected[installer] in message

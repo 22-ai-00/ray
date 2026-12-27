@@ -311,11 +311,11 @@ def test_detect_active_systemd_services_respects_environment_files(tmp_path, iso
         ),
         (
             '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"] }]\n',
-            ["uv", "tool", "upgrade", "freehand-ai"],
+            ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", f"freehand-ai[all] @ {cli.SOURCE}"],
         ),
         (
             '[tool]\nrequirements = [{ name = "freehand-ai" }]\n',
-            ["uv", "tool", "upgrade", "freehand-ai"],
+            ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", cli.SOURCE],
         ),
         (
             '[[tool.requirements]]\nname = "freehand_ai"\nextras = ["all"]\ndirectory = \'/opt/my#ray\'\n',
@@ -323,11 +323,11 @@ def test_detect_active_systemd_services_respects_environment_files(tmp_path, iso
         ),
         (
             "[tool\nmalformed = [{\n",
-            ["uv", "tool", "upgrade", "freehand-ai"],
+            ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", cli.SOURCE],
         ),
         (
             "",
-            ["uv", "tool", "upgrade", "freehand-ai"],
+            ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", cli.SOURCE],
         ),
     ],
 )
@@ -568,13 +568,14 @@ def test_run_systemd_safe_update_outside_cgroup_and_system_scope(tmp_path):
         try:
             root_prefix = tmp_path / "sys-prefix"
             root_prefix.mkdir()
+            root_resolved = root_prefix.resolve()
             mp_root.setattr(
                 gw_service.os,
                 "stat",
-                lambda path, real_stat=os.stat: (
+                lambda path, *args, real_stat=os.stat, target=root_resolved, **kwargs: (
                     types.SimpleNamespace(st_uid=0)
-                    if Path(path) == root_prefix.resolve()
-                    else real_stat(path)
+                    if Path(path) == target
+                    else real_stat(path, *args, **kwargs)
                 ),
             )
             assert gw_service._resolve_system_upgrade_user(
@@ -590,13 +591,14 @@ def test_run_systemd_safe_update_outside_cgroup_and_system_scope(tmp_path):
         try:
             bob_prefix = tmp_path / "bob-prefix"
             bob_prefix.mkdir()
+            bob_resolved = bob_prefix.resolve()
             mp_owner.setattr(
                 gw_service.os,
                 "stat",
-                lambda path, real_stat=os.stat: (
+                lambda path, *args, real_stat=os.stat, target=bob_resolved, **kwargs: (
                     types.SimpleNamespace(st_uid=1002)
-                    if Path(path) == bob_prefix.resolve()
-                    else real_stat(path)
+                    if Path(path) == target
+                    else real_stat(path, *args, **kwargs)
                 ),
             )
             mp_owner.setattr(
@@ -621,17 +623,19 @@ def test_run_systemd_safe_update_outside_cgroup_and_system_scope(tmp_path):
             user_site_pkg = tmp_path / "alice-user-site" / "freehand"
             sys_prefix.mkdir()
             user_site_pkg.mkdir(parents=True)
+            sys_resolved = sys_prefix.resolve()
+            user_resolved = user_site_pkg.resolve()
             mp_user_site.setattr(sys, "prefix", str(sys_prefix))
             mp_user_site.setattr(freehand, "__file__", str(user_site_pkg / "__init__.py"))
             mp_user_site.setattr(
                 gw_service.os,
                 "stat",
-                lambda path, real_stat=os.stat: (
+                lambda path, *args, real_stat=os.stat, sr=sys_resolved, ur=user_resolved, **kwargs: (
                     types.SimpleNamespace(st_uid=0)
-                    if Path(path) == sys_prefix.resolve()
+                    if Path(path) == sr
                     else types.SimpleNamespace(st_uid=1001)
-                    if Path(path) == user_site_pkg.resolve()
-                    else real_stat(path)
+                    if Path(path) == ur
+                    else real_stat(path, *args, **kwargs)
                 ),
             )
             mp_user_site.setattr(

@@ -3833,57 +3833,555 @@ def _read_uv_receipt_requirements(receipt_path: Path) -> list[dict[str, Any]]:
     return _parse_uv_receipt_fallback(text)
 
 
-def update_command(
+DEFAULT_UPDATE_REPO = "22-ai-00/ray"
+UPDATE_GITHUB_BASE = "https://github.com"
+UPDATE_API_BASE = "https://api.github.com"
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_TAG_CHARS_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+_SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+?)[ \t]*$")
+_VER_SPLIT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)*)(.*)$")
+_VER_PRE_RE = re.compile(r"^[._-]*(a|alpha|b|beta|c|rc|pre|preview|dev)[._-]*([0-9]*)(.*)$", re.IGNORECASE)
+_VER_POST_RE = re.compile(r"^[._-]*post[._-]*([0-9]*)(.*)$", re.IGNORECASE)
+_PRE_STAGE_ORDER = {
+    "dev": 0,
+    "a": 1,
+    "alpha": 1,
+    "b": 2,
+    "beta": 2,
+    "c": 3,
+    "rc": 3,
+    "pre": 3,
+    "preview": 3,
+}
+_URL_CRED_RE = re.compile(r"://[^/\s@]+@")
+
+
+class _UpdateError(RuntimeError):
+    """Base error for wheel-first self-update failures."""
+
+
+class _UpdateNetworkError(_UpdateError):
+    """Network, proxy, TLS, timeout, or HTTP error while checking or downloading a release."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class _UpdateVerifyError(_UpdateError):
+    """Integrity or post-install version verification error."""
+
+
+def _resolve_update_repo() -> str:
+    raw = str(os.environ.get("RAY_GITHUB_REPO") or os.environ.get("FREEHAND_UPDATE_REPO") or "").strip()
+    repo = raw.strip("/") if raw else DEFAULT_UPDATE_REPO
+    parts = repo.split("/")
+    if not _REPO_SLUG_RE.fullmatch(repo) or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Invalid GitHub repository slug: {raw!r} (expected owner/repo).")
+    return repo
+
+
+def _normalize_release_tag(raw: str) -> tuple[str, str]:
+    text = str(raw or "").strip()
+    if (
+        not text
+        or ".." in text
+        or "/" in text
+        or "\\" in text
+        or any(ch.isspace() for ch in text)
+        or not _TAG_CHARS_RE.fullmatch(text)
+    ):
+        raise ValueError(f"Invalid release version tag: {raw!r} (expected vX.Y.Z or X.Y.Z).")
+    if text[0] in ("v", "V") and len(text) > 1 and text[1].isdigit():
+        ver = text[1:]
+        return f"v{ver}", ver
+    if text[0].isdigit():
+        return f"v{text}", text
+    raise ValueError(f"Invalid release version tag: {raw!r} (expected vX.Y.Z or X.Y.Z).")
+
+
+def _version_sort_key(raw: str) -> tuple[tuple[int, ...], int, tuple[tuple[int, Any], ...]]:
+    text = str(raw or "").strip()
+    if text.startswith(("v", "V")) and len(text) > 1 and text[1].isdigit():
+        text = text[1:]
+    base = text.split("+", 1)[0].strip()
+    match = _VER_SPLIT_RE.match(base)
+    if not match:
+        return (0,), 0, ((0, base.lower()),)
+    core = tuple(int(part) for part in match.group(1).split("."))
+    suffix = match.group(2).strip()
+    if not suffix:
+        return core, 1, ()
+    post_match = _VER_POST_RE.match(suffix)
+    if post_match:
+        post_num = int(post_match.group(1) or "0")
+        rest = post_match.group(2).strip("._-").lower()
+        tail: tuple[tuple[int, Any], ...] = ((0, post_num),) + (((1, rest),) if rest else ())
+        return core, 2, tail
+    pre_match = _VER_PRE_RE.match(suffix)
+    if pre_match:
+        stage = _PRE_STAGE_ORDER.get(pre_match.group(1).lower(), 0)
+        pre_num = int(pre_match.group(2) or "0")
+        rest = pre_match.group(3).strip("._-").lower()
+        tail = ((0, stage), (0, pre_num)) + (((1, rest),) if rest else ())
+        return core, 0, tail
+    return core, 0, ((0, -1), (1, suffix.lower()))
+
+
+def _compare_versions(left: str, right: str) -> int:
+    l_core, l_rank, l_tail = _version_sort_key(left)
+    r_core, r_rank, r_tail = _version_sort_key(right)
+    max_len = max(len(l_core), len(r_core))
+    l_pad = l_core + (0,) * (max_len - len(l_core))
+    r_pad = r_core + (0,) * (max_len - len(r_core))
+    if (l_pad, l_rank, l_tail) < (r_pad, r_rank, r_tail):
+        return -1
+    if (l_pad, l_rank, l_tail) > (r_pad, r_rank, r_tail):
+        return 1
+    return 0
+
+
+def _redact_url_creds(text: str) -> str:
+    return _URL_CRED_RE.sub("://***@", str(text or ""))
+
+
+def _proxy_error_hint(action: str, detail: str) -> str:
+    clean = _redact_url_creds(detail).strip() or "network error"
+    return (
+        f"{action}: {clean}. Check your network connection and proxy settings "
+        "(HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY)."
+    )
+
+
+def _update_http_request(
+    url: str,
+    *,
+    follow_redirects: bool = True,
+    timeout: float = 30.0,
+    headers: dict[str, str] | None = None,
+    dest_path: Path | None = None,
+    max_redirects: int = 10,
+) -> tuple[int, dict[str, str], bytes]:
+    """Perform a hop-by-hop HTTP GET honoring HTTP(S)_PROXY, ALL_PROXY, and CIDR NO_PROXY."""
+    import ssl
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    from freehand import net
+
+    try:
+        import httpx  # type: ignore[import-not-found]
+    except ImportError:
+        httpx = None  # type: ignore[assignment]
+
+    req_headers = {"User-Agent": f"ray/{RAY_VERSION}"}
+    if headers:
+        req_headers.update(headers)
+
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req: Any, fp: Any, code: int, msg: str, hdrs: Any, newurl: str) -> None:
+            return None
+
+    cur_url = url
+    for _hop in range(max_redirects + 1):
+        bypass = net.should_bypass_proxy(cur_url)
+        if httpx is not None:
+            try:
+                with httpx.Client(trust_env=not bypass, follow_redirects=False, timeout=timeout) as client:
+                    if dest_path is not None:
+                        with client.stream("GET", cur_url, headers=req_headers) as resp:
+                            status = int(resp.status_code)
+                            hdrs = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+                            if follow_redirects and status in (301, 302, 303, 307, 308) and hdrs.get("location"):
+                                cur_url = urllib.parse.urljoin(cur_url, hdrs["location"])
+                                continue
+                            if status == 200:
+                                try:
+                                    with dest_path.open("wb") as fh:
+                                        for chunk in resp.iter_bytes(chunk_size=65536):
+                                            if chunk:
+                                                fh.write(chunk)
+                                except Exception:
+                                    with contextlib.suppress(OSError):
+                                        dest_path.unlink()
+                                    raise
+                                return status, hdrs, b""
+                            body = resp.read()
+                            return status, hdrs, body[:65536]
+                    resp = client.get(cur_url, headers=req_headers)
+                    status = int(resp.status_code)
+                    hdrs = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+                    if follow_redirects and status in (301, 302, 303, 307, 308) and hdrs.get("location"):
+                        cur_url = urllib.parse.urljoin(cur_url, hdrs["location"])
+                        continue
+                    return status, hdrs, resp.content
+            except (httpx.HTTPError, httpx.InvalidURL, ssl.SSLError, TimeoutError, ConnectionError, OSError) as exc:
+                raise _UpdateNetworkError(
+                    _proxy_error_hint(
+                        f"Request failed for {_redact_url_creds(cur_url)}",
+                        str(exc) or type(exc).__name__,
+                    )
+                ) from exc
+        else:
+            extra_handlers: list[Any] = [_NoRedirectHandler()]
+            if not bypass:
+                proxies = urllib.request.getproxies()
+                all_proxy = proxies.get("all") or ""
+                if all_proxy.startswith(("http://", "https://")):
+                    merged = {k: v for k, v in proxies.items() if k in ("http", "https")}
+                    merged.setdefault("http", all_proxy)
+                    merged.setdefault("https", all_proxy)
+                    extra_handlers.insert(0, auth.CIDRProxyHandler(merged))
+            opener = net.build_opener_for_url(cur_url, *extra_handlers)
+            req = urllib.request.Request(cur_url, headers=req_headers, method="GET")
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    status = int(getattr(resp, "status", 200))
+                    hdrs = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+                    if follow_redirects and status in (301, 302, 303, 307, 308) and hdrs.get("location"):
+                        cur_url = urllib.parse.urljoin(cur_url, hdrs["location"])
+                        continue
+                    if dest_path is not None and status == 200:
+                        try:
+                            with dest_path.open("wb") as fh:
+                                while True:
+                                    chunk = resp.read(65536)
+                                    if not chunk:
+                                        break
+                                    fh.write(chunk)
+                        except Exception:
+                            with contextlib.suppress(OSError):
+                                dest_path.unlink()
+                            raise
+                        return status, hdrs, b""
+                    return status, hdrs, resp.read()
+            except urllib.error.HTTPError as exc:
+                status = int(exc.code)
+                hdrs = {str(k).lower(): str(v) for k, v in (exc.headers.items() if exc.headers else ())}
+                body = b""
+                with contextlib.suppress(OSError):
+                    body = exc.read(65536)
+                with contextlib.suppress(OSError):
+                    exc.close()
+                if follow_redirects and status in (301, 302, 303, 307, 308) and hdrs.get("location"):
+                    cur_url = urllib.parse.urljoin(cur_url, hdrs["location"])
+                    continue
+                return status, hdrs, body
+            except (urllib.error.URLError, ssl.SSLError, TimeoutError, ConnectionError, OSError) as exc:
+                reason = getattr(exc, "reason", None)
+                detail = str(reason) if reason is not None else str(exc)
+                raise _UpdateNetworkError(
+                    _proxy_error_hint(f"Request failed for {_redact_url_creds(cur_url)}", detail or type(exc).__name__)
+                ) from exc
+
+    raise _UpdateNetworkError(
+        _proxy_error_hint(
+            f"Too many redirects while fetching {_redact_url_creds(url)}",
+            f"exceeded {max_redirects} redirects",
+        )
+    )
+
+
+def _resolve_latest_release(
+    repo: str,
+    *,
+    github_base: str | None = None,
+    api_base: str | None = None,
+    timeout: float = 20.0,
+) -> dict[str, str]:
+    """Resolve the latest GitHub Release tag via /releases/latest redirect, falling back to the REST API."""
+    import urllib.parse
+
+    gh_base = (github_base or UPDATE_GITHUB_BASE).rstrip("/")
+    ap_base = (api_base or UPDATE_API_BASE).rstrip("/")
+    latest_url = f"{gh_base}/{repo}/releases/latest"
+    redirect_err = ""
+
+    try:
+        status, hdrs, _body = _update_http_request(latest_url, follow_redirects=False, timeout=timeout)
+        if status in (301, 302, 303, 307, 308):
+            location = str(hdrs.get("location") or "").strip()
+            if location:
+                resolved = urllib.parse.urljoin(latest_url, location)
+                parsed_path = urllib.parse.urlsplit(resolved).path.rstrip("/")
+                match = re.search(r"/tag/([^/?#]+)$", parsed_path)
+                if match:
+                    raw_tag = urllib.parse.unquote(match.group(1))
+                    try:
+                        tag, ver = _normalize_release_tag(raw_tag)
+                        return {
+                            "tag": tag,
+                            "version": ver,
+                            "release_url": f"{gh_base}/{repo}/releases/tag/{tag}",
+                            "repo": repo,
+                        }
+                    except ValueError as exc:
+                        redirect_err = str(exc)
+                else:
+                    redirect_err = f"redirect location did not end with /tag/<tag>: {_redact_url_creds(location)}"
+            else:
+                redirect_err = f"HTTP {status} redirect without Location header"
+        else:
+            redirect_err = f"unexpected HTTP {status} from {latest_url}"
+    except _UpdateNetworkError as exc:
+        redirect_err = str(exc)
+
+    api_url = f"{ap_base}/repos/{repo}/releases/latest"
+    status, _hdrs, body = _update_http_request(
+        api_url,
+        follow_redirects=True,
+        timeout=timeout,
+        headers={"Accept": "application/vnd.github+json"},
+    )
+    if status != 200:
+        detail = f"HTTP {status} from {api_url}"
+        if redirect_err:
+            detail = f"{detail} (redirect check failed: {redirect_err})"
+        raise _UpdateNetworkError(_proxy_error_hint("Failed to resolve latest release", detail), status_code=status)
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise _UpdateNetworkError(
+            _proxy_error_hint("Invalid JSON response from GitHub Releases API", str(exc)),
+            status_code=status,
+        ) from exc
+    if not isinstance(payload, dict) or not str(payload.get("tag_name") or "").strip():
+        raise _UpdateNetworkError(
+            _proxy_error_hint("GitHub Releases API response missing tag_name", api_url),
+            status_code=status,
+        )
+    try:
+        tag, ver = _normalize_release_tag(str(payload["tag_name"]))
+    except ValueError as exc:
+        raise _UpdateNetworkError(str(exc), status_code=status) from exc
+    html_url = str(payload.get("html_url") or "").strip()
+    release_url = html_url if html_url.startswith(("https://", "http://")) else f"{gh_base}/{repo}/releases/tag/{tag}"
+    return {
+        "tag": tag,
+        "version": ver,
+        "release_url": release_url,
+        "repo": repo,
+    }
+
+
+def _parse_sha256sums(text: str, filename: str) -> str:
+    """Strictly parse SHA256SUMS.txt and return the lowercase SHA-256 hex digest for *filename*."""
+    found: str | None = None
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip("\r\n").strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _SHA256SUMS_LINE_RE.match(line)
+        if not match:
+            continue
+        digest = match.group(1).lower()
+        entry_name = match.group(2)
+        if entry_name == filename or entry_name == f"./{filename}":
+            if found is not None and found != digest:
+                raise _UpdateVerifyError(f"Conflicting SHA-256 entries for {filename} in SHA256SUMS.txt.")
+            found = digest
+    if found is None:
+        raise _UpdateVerifyError(f"Missing SHA-256 entry for {filename} in SHA256SUMS.txt.")
+    return found
+
+
+def _verify_file_sha256(file_path: Path, sums_text: str, expected_filename: str) -> str:
+    """Verify *file_path* against *expected_filename* in *sums_text*; raise _UpdateVerifyError on mismatch."""
+    import hashlib
+    import hmac
+
+    expected = _parse_sha256sums(sums_text, expected_filename)
+    hasher = hashlib.sha256()
+    try:
+        with file_path.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+    except OSError as exc:
+        raise _UpdateVerifyError(f"Unable to read downloaded wheel for checksum verification: {exc}") from exc
+    actual = hasher.hexdigest().lower()
+    if not hmac.compare_digest(actual, expected):
+        raise _UpdateVerifyError(
+            f"SHA-256 mismatch for {expected_filename}: expected {expected}, got {actual}."
+        )
+    return actual
+
+
+def _parse_ray_version_output(text: str) -> str | None:
+    match = re.search(r"\bray\s+v?([0-9][A-Za-z0-9._+-]*)", str(text or ""), re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def _verify_installed_version(expected_version: str, *, uv_bin: str | None = None) -> str:
+    """Verify the installed Ray CLI reports *expected_version* after upgrade."""
+    cand_bin: str | None = None
+    uv_exe = uv_bin or shutil.which("uv")
+    bin_dirs: list[Path] = []
+    if uv_exe:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            proc = subprocess.run(
+                [uv_exe, "tool", "dir", "--bin"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            raw_dir = (proc.stdout or "").strip().splitlines()
+            if proc.returncode == 0 and raw_dir and raw_dir[0].strip():
+                bin_dirs.append(Path(raw_dir[0].strip()))
+    bin_dirs.append(Path(sys.executable).parent)
+    for bdir in bin_dirs:
+        for name in ("ray.exe", "ray", "freehand.exe", "freehand"):
+            cand = bdir / name
+            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+                cand_bin = str(cand)
+                break
+        if cand_bin:
+            break
+    if not cand_bin:
+        cand_bin = shutil.which("ray") or shutil.which("freehand")
+
+    cmd = (
+        [cand_bin, "--version"]
+        if cand_bin
+        else [sys.executable, "-c", "import freehand; print(f'ray {freehand.RAY_VERSION}')"]
+    )
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _UpdateVerifyError(f"Failed to run post-install version check: {exc}") from exc
+    output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    if proc.returncode != 0:
+        raise _UpdateVerifyError(
+            f"Post-install version check failed (exit {proc.returncode}): {output or 'no output'}"
+        )
+    installed = _parse_ray_version_output(output)
+    if not installed:
+        raise _UpdateVerifyError(f"Could not parse installed Ray version from: {output!r}")
+    if _compare_versions(installed, expected_version) != 0:
+        raise _UpdateVerifyError(
+            f"Installed version mismatch after update: expected {expected_version}, got {installed}."
+        )
+    return installed
+
+
+def _resolve_receipt_extras(
+    req: dict[str, Any] | None,
+    *,
+    channels_path: Path | None = None,
+) -> list[str]:
+    extras: list[str] = []
+    if isinstance(req, dict):
+        raw_extras = req.get("extras")
+        if isinstance(raw_extras, list):
+            for item in raw_extras:
+                ext = str(item or "").strip()
+                if ext and ext not in extras:
+                    extras.append(ext)
+    from freehand.gateway import service as gw_service
+    active_channels = gw_service.enabled_external_channels(channels_path=channels_path)
+    if active_channels:
+        if not extras:
+            extras = ["all"]
+        elif "all" not in extras and "channels" not in extras:
+            if any(p != "feishu" for p in active_channels) or "feishu" not in extras:
+                extras.append("all")
+    return extras
+
+
+def _direct_url_is_editable(package_file: Path) -> bool:
+    site_dir = package_file.resolve().parent
+    if site_dir.name == "freehand":
+        site_dir = site_dir.parent
+    if site_dir.is_dir():
+        for dist_name in (DIST, _normalize_dist_name(DIST).replace("-", "_"), "freehand"):
+            for entry in sorted(site_dir.glob(f"{dist_name}-*.dist-info")):
+                du = entry / "direct_url.json"
+                if not du.is_file():
+                    continue
+                with contextlib.suppress(OSError, ValueError):
+                    data = json.loads(du.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and isinstance(data.get("dir_info"), dict):
+                        if data["dir_info"].get("editable") is True:
+                            return True
+    from importlib import metadata
+    with contextlib.suppress(metadata.PackageNotFoundError, OSError, ValueError):
+        dist = metadata.distribution(DIST)
+        loc_fn = getattr(dist, "locate_file", None)
+        if loc_fn is not None and Path(str(loc_fn(""))).resolve() != site_dir:
+            return False
+        raw = dist.read_text("direct_url.json") or ""
+        if raw:
+            data = json.loads(raw)
+            if isinstance(data, dict) and isinstance(data.get("dir_info"), dict):
+                return data["dir_info"].get("editable") is True
+    return False
+
+
+def _inspect_install_source(
     prefix: Path,
     package_file: Path,
     *,
     channels_path: Path | None = None,
-) -> list[str] | None:
-    """How to upgrade this installation, judged by what installed it; None for a source checkout."""
+) -> dict[str, Any]:
+    """Classify the current Ray installation without falling back to PyPI."""
     if "site-packages" not in package_file.resolve().parts:
-        return None
+        return {"mode": "source", "extras": [], "cmd": None}
     receipt_path = prefix / "uv-receipt.toml"
     if receipt_path.exists():
         accepted = {_normalize_dist_name(DIST), "freehand"}
+        matched_req: dict[str, Any] | None = None
         for req in _read_uv_receipt_requirements(receipt_path):
-            if _normalize_dist_name(str(req.get("name") or "")) not in accepted:
-                continue
-            raw_extras = req.get("extras")
-            extras: list[str] = []
-            if isinstance(raw_extras, list):
-                for item in raw_extras:
-                    ext = str(item or "").strip()
-                    if ext and ext not in extras:
-                        extras.append(ext)
-            from freehand.gateway import service as gw_service
-            active_channels = gw_service.enabled_external_channels(channels_path=channels_path)
-            if active_channels:
-                if not extras:
-                    extras = ["all"]
-                elif "all" not in extras and "channels" not in extras:
-                    if any(p != "feishu" for p in active_channels) or "feishu" not in extras:
-                        extras.append("all")
-            extras_suffix = f"[{','.join(extras)}]" if extras else ""
+            if _normalize_dist_name(str(req.get("name") or "")) in accepted:
+                matched_req = req
+                break
+        extras = _resolve_receipt_extras(matched_req, channels_path=channels_path)
+        extras_suffix = f"[{','.join(extras)}]" if extras else ""
 
-            editable_val = req.get("editable")
+        if matched_req is not None:
+            editable_val = matched_req.get("editable")
             if isinstance(editable_val, str) and editable_val.strip():
                 src_dir = editable_val.strip()
                 clean_dir = src_dir.rstrip("/\\") or src_dir
-                return ["uv", "tool", "install", "--force", "--reinstall", "--editable", f"{clean_dir}{extras_suffix}"]
+                return {
+                    "mode": "editable",
+                    "extras": extras,
+                    "path": clean_dir,
+                    "cmd": ["uv", "tool", "install", "--force", "--reinstall", "--editable",
+                            f"{clean_dir}{extras_suffix}"],
+                }
 
-            dir_val = req.get("directory")
+            dir_val = matched_req.get("directory")
             if isinstance(dir_val, str) and dir_val.strip():
                 src_dir = dir_val.strip()
                 clean_dir = src_dir.rstrip("/\\") or src_dir
+                is_edit = editable_val is True
                 cmd = ["uv", "tool", "install", "--force", "--reinstall"]
-                if editable_val is True:
+                if is_edit:
                     cmd.append("--editable")
                 cmd.append(f"{clean_dir}{extras_suffix}")
-                return cmd
+                return {
+                    "mode": "editable" if is_edit else "local_dir",
+                    "extras": extras,
+                    "path": clean_dir,
+                    "cmd": cmd,
+                }
 
-            raw_git = str(req.get("git") or "").strip()
+            raw_path = str(matched_req.get("path") or "").strip()
+            if raw_path:
+                return {
+                    "mode": "uv_release",
+                    "extras": extras,
+                    "receipt_path": raw_path,
+                    "cmd": None,
+                }
+
+            raw_git = str(matched_req.get("git") or "").strip()
             if not raw_git:
-                raw_url = str(req.get("url") or "").strip()
+                raw_url = str(matched_req.get("url") or "").strip()
                 if raw_url.startswith("git+"):
                     raw_git = raw_url
             if raw_git:
@@ -3893,54 +4391,69 @@ def update_command(
                 if clean_git:
                     git_spec = f"git+{clean_git}"
                     target = f"{DIST}{extras_suffix} @ {git_spec}" if extras else git_spec
-                    return ["uv", "tool", "install", "--force", "--reinstall", target]
+                    return {
+                        "mode": "uv_git",
+                        "extras": extras,
+                        "receipt_git": git_spec,
+                        "cmd": ["uv", "tool", "install", "--force", "--reinstall", target],
+                    }
 
-            return ["uv", "tool", "upgrade", DIST]
-        return ["uv", "tool", "upgrade", DIST]
+        if _direct_url_is_editable(package_file):
+            return {"mode": "editable", "extras": extras, "cmd": None}
+        return {"mode": "uv_release", "extras": extras, "cmd": None}
+
+    if _direct_url_is_editable(package_file):
+        return {"mode": "editable", "extras": [], "cmd": None}
     if (prefix / "pipx_metadata.json").exists():
-        return ["pipx", "upgrade", DIST]
+        return {"mode": "pipx", "extras": [], "cmd": ["pipx", "upgrade", DIST]}
     # pip keeps an installation from a Git URL whose version has not changed, which is most new commits
-    return [sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall", SOURCE]
+    return {"mode": "pip", "extras": [], "cmd": [sys.executable, "-m", "pip", "install", "--upgrade",
+                                                 "--force-reinstall", SOURCE]}
 
 
-def cmd_update(args: argparse.Namespace | None) -> int:
-    if sys.platform == "win32" and getattr(sys, "frozen", False):
-        print("This CLI ships with Freehand Desktop. Check for updates in Desktop or rebuild your local Beta.")
-        return 0
-    delay_opt = getattr(args, "delay", None)
-    no_wait = bool(getattr(args, "no_wait", False))
-    if delay_opt is not None:
-        delay_val = float(delay_opt)
-        if not math.isfinite(delay_val) or delay_val < 0.0:
-            print(f"Invalid --delay value {delay_opt!r}: expected a non-negative finite number.", file=sys.stderr)
-            return 2
-    else:
-        delay_val = None
-    import freehand
-    cmd = update_command(Path(sys.prefix), Path(freehand.__file__))
-    if cmd is None:
-        print(f"Freehand {__version__} runs from a source checkout at {Path(freehand.__file__).resolve().parents[2]}; "
-              "update it with git pull.")
-        return 0
-    if sys.platform == "win32":
-        from importlib import metadata
-        # install.ps1 installs the checkout into site-packages, with a uv receipt just like an index install.
-        with contextlib.suppress(metadata.PackageNotFoundError, OSError, ValueError):
-            origin = json.loads(metadata.distribution(DIST).read_text("direct_url.json") or "{}")
-            if isinstance(origin, dict) and "dir_info" in origin:
-                print(r"Close running Freehand sessions, update your checkout and rerun .\install.ps1 in PowerShell.")
-                return 0
-        # Windows locks the running launcher. Let PowerShell replace it after this process exits.
-        if cmd[0] == sys.executable:
-            python = sys.executable.replace("'", "''")
-            command = f"& '{python}' -m pip install --upgrade {DIST}"
-        else:
-            command = " ".join(
-                f"'{part.replace(chr(39), chr(39) * 2)}'" if any(ch.isspace() for ch in part) else part
-                for part in cmd
-            )
-        print(f"Close running Freehand sessions, then run in PowerShell:\n  {command}")
-        return 0
+def update_command(
+    prefix: Path,
+    package_file: Path,
+    *,
+    channels_path: Path | None = None,
+    wheel_path: Path | str | None = None,
+) -> list[str] | None:
+    """How to upgrade this installation, judged by what installed it; None for a source checkout."""
+    info = _inspect_install_source(prefix, package_file, channels_path=channels_path)
+    mode = info["mode"]
+    if mode == "source":
+        return None
+    if info.get("cmd") is not None:
+        return list(info["cmd"])
+    if mode == "editable":
+        return None
+    # Never fall back to PyPI `uv tool upgrade freehand-ai` (PyPI only hosts old 0.2.0).
+    extras = list(info.get("extras") or [])
+    extras_suffix = f"[{','.join(extras)}]" if extras else ""
+    if wheel_path is not None:
+        return ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", f"{wheel_path}{extras_suffix}"]
+    target = f"{DIST}{extras_suffix} @ {SOURCE}" if extras else SOURCE
+    return ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", target]
+
+
+def _emit_update_json(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, ensure_ascii=False))
+
+
+def _dispatch_update_command(
+    cmd: list[str],
+    *,
+    delay_val: float | None,
+    no_wait: bool,
+    as_json: bool = False,
+    cleanup_paths: list[Path] | None = None,
+    release_meta: dict[str, str] | None = None,
+    install_method: str = "",
+) -> tuple[int, bool]:
+    """Run an upgrade command safely (systemd transient unit on Linux when active services exist).
+
+    Returns (exit_code, cleanup_transferred_to_systemd).
+    """
     if sys.platform.startswith("linux"):
         from freehand.gateway import service as gw_service
         daemon_pid: int | None = None
@@ -3958,48 +4471,64 @@ def cmd_update(args: argparse.Namespace | None) -> int:
             )
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
-            return 1
+            return 1, False
         if active_services:
             in_same_cgroup = any(bool(s.get("in_same_cgroup")) for s in active_services)
             will_wait = (not in_same_cgroup) and (not no_wait)
             unit_names = ", ".join(s["unit"] for s in active_services)
-            if will_wait:
+            if will_wait and not as_json:
                 print(
                     f"Ray {RAY_VERSION} (Freehand {__version__}): running systemd-safe update for "
                     f"{unit_names} via isolated transient unit...",
                     flush=True,
                 )
+            detached_cleanup = cleanup_paths if (cleanup_paths and not will_wait) else None
+            kwargs: dict[str, Any] = {"delay_s": delay_val, "wait": (not no_wait)}
+            if detached_cleanup:
+                kwargs["cleanup_paths"] = detached_cleanup
             try:
-                res = gw_service.run_systemd_safe_update(
-                    active_services,
-                    cmd,
-                    delay_s=delay_val,
-                    wait=(not no_wait),
-                )
+                res = gw_service.run_systemd_safe_update(active_services, cmd, **kwargs)
             except (RuntimeError, ValueError) as exc:
                 print(str(exc), file=sys.stderr)
-                return 1
+                return 1, False
             if res["detached"]:
-                upgrade_display = " ".join(shlex.quote(p) for p in res["upgrade_cmd"])
-                print(
-                    f"Scheduled systemd-safe update ({res['scope']} scope) via {res['transient_unit']}:\n"
-                    f"  delay:   {res['delay_s']:.1f}s\n"
-                    f"  units:   {', '.join(res['units'])}\n"
-                    f"  command: {upgrade_display}\n"
-                    f"  logs:    {res['journal_cmd']}"
-                )
-                return 0
+                if as_json and release_meta is not None:
+                    _emit_update_json({
+                        "current": RAY_VERSION,
+                        "latest": release_meta["version"],
+                        "tag": release_meta["tag"],
+                        "update_available": _compare_versions(RAY_VERSION, release_meta["version"]) < 0,
+                        "release_url": release_meta["release_url"],
+                        "repo": release_meta["repo"],
+                        "updated": False,
+                        "scheduled": True,
+                        "method": install_method,
+                        "transient_unit": res["transient_unit"],
+                        "units": list(res["units"]),
+                        "journal_cmd": res["journal_cmd"],
+                    })
+                else:
+                    upgrade_display = " ".join(shlex.quote(p) for p in res["upgrade_cmd"])
+                    print(
+                        f"Scheduled systemd-safe update ({res['scope']} scope) via {res['transient_unit']}:\n"
+                        f"  delay:   {res['delay_s']:.1f}s\n"
+                        f"  units:   {', '.join(res['units'])}\n"
+                        f"  command: {upgrade_display}\n"
+                        f"  logs:    {res['journal_cmd']}"
+                    )
+                return 0, bool(detached_cleanup)
             if res["returncode"] == 0:
-                verified = res.get("verified_channels") or []
-                verified_note = (
-                    f"; verified channels connected: {', '.join(verified)}" if verified else ""
-                )
-                print(
-                    f"Updated successfully via {res['transient_unit']}; verified active: "
-                    f"{', '.join(res['units'])}{verified_note}\n"
-                    f"  logs: {res['journal_cmd']}"
-                )
-                return 0
+                if not as_json:
+                    verified = res.get("verified_channels") or []
+                    verified_note = (
+                        f"; verified channels connected: {', '.join(verified)}" if verified else ""
+                    )
+                    print(
+                        f"Updated successfully via {res['transient_unit']}; verified active: "
+                        f"{', '.join(res['units'])}{verified_note}\n"
+                        f"  logs: {res['journal_cmd']}"
+                    )
+                return 0, False
             detail = (res.get("stderr") or res.get("stdout") or "").strip()
             msg = (
                 f"Systemd-safe update failed (exit {res['returncode']}) via {res['transient_unit']}; "
@@ -4027,12 +4556,293 @@ def cmd_update(args: argparse.Namespace | None) -> int:
                 excerpt = "\n".join(detail.splitlines()[-10:])
                 msg = f"{msg}\n{excerpt}"
             print(msg, file=sys.stderr)
-            return int(res["returncode"]) or 1
+            return int(res["returncode"]) or 1, False
+
     if not shutil.which(cmd[0]) and not Path(cmd[0]).is_absolute():
         print(f"Freehand was installed with {cmd[0]}, which is not on PATH. Run: {' '.join(cmd)}", file=sys.stderr)
-        return 1
+        return 1, False
+    if as_json:
+        return int(subprocess.call(cmd, stdout=sys.stderr)), False
     print(f"Freehand {__version__}: {' '.join(cmd)}")
-    return subprocess.call(cmd)
+    return int(subprocess.call(cmd)), False
+
+
+def cmd_update(args: argparse.Namespace | None) -> int:
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        print("This CLI ships with Freehand Desktop. Check for updates in Desktop or rebuild your local Beta.")
+        return 0
+    delay_opt = getattr(args, "delay", None)
+    no_wait = bool(getattr(args, "no_wait", False))
+    req_version = getattr(args, "version", None)
+    force = bool(getattr(args, "force", False))
+    check_only = bool(getattr(args, "check", False))
+    as_json = bool(getattr(args, "json", False))
+
+    if delay_opt is not None:
+        delay_val = float(delay_opt)
+        if not math.isfinite(delay_val) or delay_val < 0.0:
+            print(f"Invalid --delay value {delay_opt!r}: expected a non-negative finite number.", file=sys.stderr)
+            return 2
+    else:
+        delay_val = None
+
+    try:
+        repo = _resolve_update_repo()
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    target_release: dict[str, str] | None = None
+    if req_version:
+        try:
+            tag, ver = _normalize_release_tag(req_version)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        gh_base = UPDATE_GITHUB_BASE.rstrip("/")
+        target_release = {
+            "tag": tag,
+            "version": ver,
+            "release_url": f"{gh_base}/{repo}/releases/tag/{tag}",
+            "repo": repo,
+        }
+
+    import freehand
+    pkg_file = Path(freehand.__file__)
+    install_info = _inspect_install_source(Path(sys.prefix), pkg_file)
+    mode = install_info["mode"]
+
+    if check_only:
+        if target_release is None:
+            try:
+                target_release = _resolve_latest_release(repo)
+            except _UpdateError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+        update_available = _compare_versions(RAY_VERSION, target_release["version"]) < 0
+        payload = {
+            "current": RAY_VERSION,
+            "latest": target_release["version"],
+            "tag": target_release["tag"],
+            "update_available": update_available,
+            "release_url": target_release["release_url"],
+            "repo": target_release["repo"],
+            "install_mode": mode,
+        }
+        if as_json:
+            _emit_update_json(payload)
+        elif update_available:
+            print(
+                f"Update available: Ray {RAY_VERSION} -> {target_release['tag']}\n"
+                f"  release: {target_release['release_url']}"
+            )
+        else:
+            print(f"Ray {RAY_VERSION} is up to date (latest: {target_release['tag']}).")
+        return 0
+
+    if mode in ("source", "editable"):
+        checkout_root = install_info.get("path") or str(pkg_file.resolve().parents[2])
+        msg = (
+            f"Freehand {__version__} runs from a source checkout at {checkout_root}; "
+            "update it with git pull."
+        )
+        if as_json:
+            _emit_update_json({
+                "current": RAY_VERSION,
+                "latest": target_release["version"] if target_release else RAY_VERSION,
+                "update_available": False,
+                "release_url": target_release["release_url"] if target_release else "",
+                "updated": False,
+                "status": mode,
+                "message": msg,
+            })
+        else:
+            print(msg)
+        return 0
+
+    # Preserve Windows launcher-lock safety (never overwrite running ray.exe in place).
+    if sys.platform == "win32":
+        from importlib import metadata
+        with contextlib.suppress(metadata.PackageNotFoundError, OSError, ValueError):
+            origin = json.loads(metadata.distribution(DIST).read_text("direct_url.json") or "{}")
+            if isinstance(origin, dict) and "dir_info" in origin:
+                print(r"Close running Freehand sessions, update your checkout and rerun .\install.ps1 in PowerShell.")
+                return 0
+        if not req_version and mode in ("local_dir", "uv_git", "pipx", "pip"):
+            win_cmd = list(install_info["cmd"])
+            if win_cmd[0] == sys.executable:
+                python = sys.executable.replace("'", "''")
+                command = f"& '{python}' -m pip install --upgrade {DIST}"
+            else:
+                command = " ".join(
+                    f"'{part.replace(chr(39), chr(39) * 2)}'" if any(ch.isspace() for ch in part) else part
+                    for part in win_cmd
+                )
+            print(f"Close running Freehand sessions, then run in PowerShell:\n  {command}")
+            return 0
+        ps_url = f"{UPDATE_GITHUB_BASE.rstrip('/')}/{repo}/releases/latest/download/install.ps1"
+        ver_flag = f" -Version {target_release['tag']}" if target_release else ""
+        print(
+            "Close running Freehand sessions, then run in PowerShell:\n"
+            f"  & ([scriptblock]::Create((irm {ps_url}))) -Upgrade{ver_flag}"
+        )
+        return 0
+
+    # Preserve existing local_dir / pipx / pip flows when no explicit release --version is requested.
+    if not req_version and mode in ("local_dir", "pipx", "pip"):
+        cmd = list(install_info["cmd"])
+        rc, _transferred = _dispatch_update_command(
+            cmd,
+            delay_val=delay_val,
+            no_wait=no_wait,
+            as_json=as_json,
+            install_method=mode,
+        )
+        return rc
+
+    if target_release is None:
+        try:
+            target_release = _resolve_latest_release(repo)
+        except _UpdateError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+    target_tag = target_release["tag"]
+    target_ver = target_release["version"]
+    release_url = target_release["release_url"]
+    cmp_val = _compare_versions(RAY_VERSION, target_ver)
+    already_current = (cmp_val == 0) if req_version else (cmp_val >= 0)
+    if already_current and not force:
+        if as_json:
+            _emit_update_json({
+                "current": RAY_VERSION,
+                "latest": target_ver,
+                "tag": target_tag,
+                "update_available": False,
+                "release_url": release_url,
+                "repo": repo,
+                "updated": False,
+                "status": "up_to_date",
+            })
+        else:
+            print(f"Ray {RAY_VERSION} is already up to date (target: {target_tag}). Use --force to reinstall.")
+        return 0
+
+    extras = list(install_info.get("extras") or [])
+    extras_suffix = f"[{','.join(extras)}]" if extras else ""
+    gh_base = UPDATE_GITHUB_BASE.rstrip("/")
+    wheel_name = f"{_normalize_dist_name(DIST).replace('-', '_')}-{target_ver}-py3-none-any.whl"
+    wheel_url = f"{gh_base}/{repo}/releases/download/{target_tag}/{wheel_name}"
+    sums_url = f"{gh_base}/{repo}/releases/download/{target_tag}/SHA256SUMS.txt"
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ray-update-"))
+    cleanup_transferred = False
+    try:
+        wheel_path = tmp_dir / wheel_name
+        try:
+            w_status, _w_hdrs, _w_body = _update_http_request(
+                wheel_url,
+                follow_redirects=True,
+                timeout=120.0,
+                dest_path=wheel_path,
+            )
+        except _UpdateNetworkError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+        if w_status == 404:
+            if not shutil.which("git"):
+                print(
+                    f"Release asset {wheel_name} was not found (HTTP 404) at {wheel_url}, "
+                    "and git is not installed on PATH for source fallback.",
+                    file=sys.stderr,
+                )
+                return 1
+            git_spec = f"git+{gh_base}/{repo}.git@{target_tag}"
+            git_target = f"{DIST}{extras_suffix} @ {git_spec}" if extras else git_spec
+            install_cmd = ["uv", "tool", "install", "--force", "--reinstall", "--no-cache", git_target]
+            install_method = "git_fallback"
+            cleanup_list: list[Path] | None = None
+            if not as_json:
+                print(
+                    f"Release wheel {wheel_name} not found (HTTP 404); "
+                    f"falling back to git source {git_spec}...",
+                    flush=True,
+                )
+        elif w_status != 200:
+            print(
+                _proxy_error_hint(f"Failed to download {wheel_name}", f"HTTP {w_status} from {wheel_url}"),
+                file=sys.stderr,
+            )
+            return 1
+        else:
+            try:
+                s_status, _s_hdrs, s_body = _update_http_request(
+                    sums_url,
+                    follow_redirects=True,
+                    timeout=30.0,
+                )
+            except _UpdateNetworkError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            if s_status != 200:
+                print(
+                    _proxy_error_hint(
+                        "Failed to download SHA256SUMS.txt; aborting before install",
+                        f"HTTP {s_status} from {sums_url}",
+                    ),
+                    file=sys.stderr,
+                )
+                return 1
+            try:
+                sums_text = s_body.decode("utf-8")
+                _verify_file_sha256(wheel_path, sums_text, wheel_name)
+            except (UnicodeDecodeError, _UpdateVerifyError) as exc:
+                print(f"Checksum verification failed; aborting before install: {exc}", file=sys.stderr)
+                return 1
+            install_cmd = ["uv", "tool", "install", "--force", "--reinstall", "--no-cache",
+                           f"{wheel_path}{extras_suffix}"]
+            install_method = "wheel"
+            cleanup_list = [tmp_dir]
+
+        rc, cleanup_transferred = _dispatch_update_command(
+            install_cmd,
+            delay_val=delay_val,
+            no_wait=no_wait,
+            as_json=as_json,
+            cleanup_paths=cleanup_list,
+            release_meta=target_release,
+            install_method=install_method,
+        )
+        if rc != 0:
+            return rc
+        if cleanup_transferred:
+            return 0
+    finally:
+        if not cleanup_transferred:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    try:
+        installed_ver = _verify_installed_version(target_ver)
+    except _UpdateVerifyError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    if as_json:
+        _emit_update_json({
+            "current": RAY_VERSION,
+            "latest": target_ver,
+            "tag": target_tag,
+            "update_available": cmp_val < 0,
+            "release_url": release_url,
+            "repo": repo,
+            "updated": True,
+            "installed_version": installed_ver,
+            "method": install_method,
+        })
+    else:
+        print(f"Updated Ray to {target_tag} (verified installed version: {installed_ver}, method: {install_method}).")
+    return 0
 
 
 # Git Bash's own window (mintty) hands a program pipes rather than a console, and the interface needs a console.
@@ -5009,8 +5819,40 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser(
         "update",
         help=t(
-            "使用原安装工具（uv/pipx/pip）升级；Linux systemd 托管服务自动走独立单元原子升级",
-            "upgrade Freehand with the tool that installed it (systemd-safe transient unit on Linux)",
+            "优先从 GitHub Release 下载并校验 SHA-256 的 wheel 升级；Linux systemd 托管服务自动走独立单元原子升级",
+            "upgrade Ray from verified GitHub Release wheel (systemd-safe transient unit on Linux)",
+        ),
+    )
+    p.add_argument(
+        "--version",
+        default=None,
+        help=t(
+            "指定要安装的发布版本标签（支持 vX.Y.Z 或 X.Y.Z）",
+            "target release version tag (accepts vX.Y.Z or X.Y.Z)",
+        ),
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help=t(
+            "即使当前已是目标版本也强制重新下载并安装",
+            "reinstall even when already at the target version",
+        ),
+    )
+    p.add_argument(
+        "--check",
+        action="store_true",
+        help=t(
+            "仅检查是否有新版本，不下载也不安装",
+            "check for updates only without downloading or installing",
+        ),
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help=t(
+            "以 JSON 格式输出结果（支持 --check --json）",
+            "emit structured JSON output (works with --check --json)",
         ),
     )
     p.add_argument(

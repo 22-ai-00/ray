@@ -12,7 +12,8 @@
 #   .\install.ps1 -NoChannels     # core + Telegram + Email only (pure stdlib)
 #   .\install.ps1 -Editable       # editable install for local development
 #
-# Environment overrides: FREEHAND_INSTALL_SPEC, RAY_VERSION, RAY_LANG, FREEHAND_LANG.
+# Environment overrides: FREEHAND_INSTALL_SPEC, RAY_VERSION, RAY_REF, RAY_GITHUB_REPO,
+# FREEHAND_UPDATE_REPO, RAY_LANG, FREEHAND_LANG.
 [CmdletBinding()]
 param(
     [switch]$All,
@@ -22,6 +23,7 @@ param(
     [switch]$Editable,
     [switch]$GitHub,
     [string]$Version = "",
+    [string]$Ref = "",
     [switch]$Upgrade,
     [switch]$Setup,
     [switch]$NoSetup,
@@ -58,9 +60,27 @@ param(
     } catch {
     }
 
-    $RepoUrl = 'git+https://github.com/22-ai-00/ray.git'
-    $ArchiveBase = 'https://github.com/22-ai-00/ray/archive/refs'
+    $RepoSlug = $env:RAY_GITHUB_REPO
+    if ([string]::IsNullOrWhiteSpace($RepoSlug)) {
+        $RepoSlug = $env:FREEHAND_UPDATE_REPO
+    }
+    if ([string]::IsNullOrWhiteSpace($RepoSlug)) {
+        $RepoSlug = '22-ai-00/ray'
+    }
+    $RepoSlug = $RepoSlug.Trim().Trim('/')
+    $GitHubBase = $env:RAY_GITHUB_BASE_URL
+    if ([string]::IsNullOrWhiteSpace($GitHubBase)) {
+        $GitHubBase = 'https://github.com'
+    }
+    $GitHubBase = $GitHubBase.Trim().TrimEnd('/')
+    $ApiBase = $env:RAY_GITHUB_API_BASE
+    if ([string]::IsNullOrWhiteSpace($ApiBase)) {
+        $ApiBase = 'https://api.github.com'
+    }
+    $ApiBase = $ApiBase.Trim().TrimEnd('/')
+    $RepoUrl = "git+${GitHubBase}/${RepoSlug}.git"
     $DistName = 'freehand-ai'
+    $WheelPrefix = 'freehand_ai'
     $PythonSpec = '>=3.11'
 
     function Resolve-RayLangOverride {
@@ -116,12 +136,16 @@ param(
                     '\u76ee\u5f55'
                 ))
             Write-Host (Format-RayText (
-                    '  -GitHub              \u4ece GitHub \u5b89\u88c5\uff0c\u800c\u975e' +
-                    '\u5f53\u524d\u672c\u5730\u76ee\u5f55'
+                    '  -GitHub              \u4ece GitHub Release \u4e0b\u8f7d\u6821\u9a8c\u540e\u7684 wheel ' +
+                    '\u5b89\u88c5\uff08\u65e0\u9700 git\uff09'
                 ))
             Write-Host (Format-RayText (
                     '  -Version <vX.Y.Z>    \u5b89\u88c5\u6307\u5b9a\u53d1\u5e03\u6807\u7b7e\uff08\u4e5f\u53ef\u901a' +
                     '\u8fc7 $env:RAY_VERSION \u6307\u5b9a\uff09'
+                ))
+            Write-Host (Format-RayText (
+                    '  -Ref <ref>           \u4ece\u6307\u5b9a Git \u5206\u652f\u6216\u63d0\u4ea4\u5b89\u88c5' +
+                    '\uff08\u9700\u8981 git\uff0c\u4e5f\u53ef\u8bbe\u7f6e $env:RAY_REF\uff09'
                 ))
             Write-Host (Format-RayText (
                     '  -Upgrade             \u5e73\u6ed1\u5347\u7ea7\u5df2\u6709 uv tool \u5b89\u88c5\uff08\u4fdd' +
@@ -157,8 +181,9 @@ param(
             Write-Host '  -NoChannels          Skip optional channel extras (Telegram + Email remain stdlib)'
             Write-Host '  -NoFeishu            Alias for -NoChannels'
             Write-Host '  -Editable            Install a local checkout in editable mode'
-            Write-Host '  -GitHub              Install from GitHub instead of the current checkout'
+            Write-Host '  -GitHub              Install verified release wheel from GitHub (no git required)'
             Write-Host '  -Version <vX.Y.Z>    Install a specific release tag (or set $env:RAY_VERSION)'
+            Write-Host '  -Ref <ref>           Install from a Git branch or commit ref (requires git; or set $env:RAY_REF)'
             Write-Host '  -Upgrade             Upgrade an existing uv tool install cleanly without touching ~/.ray-fh'
             Write-Host '  -Setup               Run ray setup automatically after install'
             Write-Host '  -NoSetup             Skip the post-install ray setup prompt/handoff'
@@ -169,18 +194,211 @@ param(
         }
     }
 
+    function Test-RayRepoSlug {
+        param([string]$Slug)
+        if ([string]::IsNullOrWhiteSpace($Slug) -or $Slug -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
+            throw "error: invalid GitHub repository slug: ${Slug} (expected owner/repo)."
+        }
+        $parts = $Slug.Split('/')
+        if ($parts[0] -in @('', '.', '..') -or $parts[1] -in @('', '.', '..')) {
+            throw "error: invalid GitHub repository slug: ${Slug} (expected owner/repo)."
+        }
+    }
+
     function Normalize-RayTag {
         param([string]$Raw)
         $trimmed = $Raw.Trim()
-        if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed -match '[^A-Za-z0-9._+-]') {
+        if ([string]::IsNullOrWhiteSpace($trimmed) -or
+            $trimmed.Contains('..') -or
+            $trimmed -match '[^A-Za-z0-9._+-]') {
             if ($IsZh) {
                 throw (Format-RayText '\u9519\u8bef\uff1a\u65e0\u6548\u7684\u7248\u672c\u6807\u7b7e\uff1a{0}' @($Raw))
             }
             throw "error: invalid version tag: ${Raw}"
         }
-        if ($trimmed.StartsWith('v')) { return $trimmed }
+        if ($trimmed -match '^[vV][0-9]') { return ('v' + $trimmed.Substring(1)) }
         if ($trimmed -match '^[0-9]') { return "v${trimmed}" }
-        return $trimmed
+        if ($IsZh) {
+            throw (Format-RayText '\u9519\u8bef\uff1a\u65e0\u6548\u7684\u7248\u672c\u6807\u7b7e\uff1a{0}' @($Raw))
+        }
+        throw "error: invalid version tag: ${Raw}"
+    }
+
+    function Convert-TagToVersion {
+        param([string]$Tag)
+        if ($Tag -match '^[vV][0-9]') { return $Tag.Substring(1) }
+        return $Tag
+    }
+
+    function Format-RayProxyHint {
+        param(
+            [string]$Action,
+            [string]$Detail
+        )
+        $clean = [regex]::Replace([string]$Detail, '://[^/\s@]+@', '://***@').Trim()
+        if ([string]::IsNullOrWhiteSpace($clean)) { $clean = 'network error' }
+        return (
+            "${Action}: ${clean}. Check your network connection and proxy settings " +
+            "(HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY)."
+        )
+    }
+
+    function Get-RayHttpStatusCode {
+        param($ExceptionObj)
+        try {
+            if ($null -ne $ExceptionObj -and $null -ne $ExceptionObj.Response) {
+                return [int]$ExceptionObj.Response.StatusCode
+            }
+        } catch {
+        }
+        return $null
+    }
+
+    function Extract-RayTagFromLocation {
+        param([string]$Location)
+        if ([string]::IsNullOrWhiteSpace($Location)) { return '' }
+        $clean = $Location.Split('?')[0].Split('#')[0].TrimEnd('/')
+        if ($clean -match '/tag/([^/]+)$') {
+            $cand = [System.Uri]::UnescapeDataString($Matches[1])
+            if (-not [string]::IsNullOrWhiteSpace($cand)) {
+                return (Normalize-RayTag $cand)
+            }
+        }
+        return ''
+    }
+
+    function Resolve-RayLatestTag {
+        param(
+            [string]$Repo,
+            [string]$GhBase,
+            [string]$ApBase
+        )
+        $latestUrl = "${GhBase}/${Repo}/releases/latest"
+        $redirErr = ''
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($latestUrl)
+            $req.Method = 'GET'
+            $req.AllowAutoRedirect = $false
+            $req.Timeout = 20000
+            $req.UserAgent = 'ray-installer'
+            $resp = $null
+            try {
+                $resp = $req.GetResponse()
+            } catch [System.Net.WebException] {
+                $resp = $_.Exception.Response
+                if ($null -eq $resp) { throw }
+            }
+            try {
+                $status = [int]$resp.StatusCode
+                if ($status -in @(301, 302, 303, 307, 308)) {
+                    $loc = [string]$resp.Headers['Location']
+                    $tag = Extract-RayTagFromLocation $loc
+                    if (-not [string]::IsNullOrWhiteSpace($tag)) {
+                        return $tag
+                    }
+                    $redirErr = "redirect location did not end with /tag/<tag>: ${loc}"
+                } else {
+                    $redirErr = "unexpected HTTP ${status} from ${latestUrl}"
+                }
+            } finally {
+                if ($null -ne $resp) { $resp.Close() }
+            }
+        } catch {
+            $redirErr = [string]$_.Exception.Message
+        }
+
+        $apiUrl = "${ApBase}/repos/${Repo}/releases/latest"
+        try {
+            $headers = @{
+                'Accept' = 'application/vnd.github+json'
+                'User-Agent' = 'ray-installer'
+            }
+            $data = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 20 -ErrorAction Stop
+            $rawTag = [string]$data.tag_name
+            if ([string]::IsNullOrWhiteSpace($rawTag)) {
+                throw "API response missing tag_name"
+            }
+            return (Normalize-RayTag $rawTag)
+        } catch {
+            $detail = [string]$_.Exception.Message
+            if (-not [string]::IsNullOrWhiteSpace($redirErr)) {
+                $detail = "${detail} (redirect check failed: ${redirErr})"
+            }
+            throw (Format-RayProxyHint "error: failed to resolve latest release for ${Repo}" $detail)
+        }
+    }
+
+    function Invoke-RayDownload {
+        param(
+            [string]$Url,
+            [string]$DestPath,
+            [int]$TimeoutSec = 180
+        )
+        $iwrParams = @{
+            Uri = $Url
+            OutFile = $DestPath
+            TimeoutSec = $TimeoutSec
+            Headers = @{ 'User-Agent' = 'ray-installer' }
+            ErrorAction = 'Stop'
+        }
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            $iwrParams['UseBasicParsing'] = $true
+        }
+        try {
+            Invoke-WebRequest @iwrParams | Out-Null
+            return 200
+        } catch {
+            $status = Get-RayHttpStatusCode $_.Exception
+            if ($status -eq 404) {
+                return 404
+            }
+            $detail = [string]$_.Exception.Message
+            if ($null -ne $status) {
+                $detail = "HTTP ${status} from ${Url} (${detail})"
+            }
+            throw (Format-RayProxyHint "error: failed to download ${Url}" $detail)
+        }
+    }
+
+    function Get-RayExpectedSha256 {
+        param(
+            [string]$SumsPath,
+            [string]$Filename
+        )
+        $found = ''
+        $lines = Get-Content -LiteralPath $SumsPath -Encoding UTF8 -ErrorAction Stop
+        foreach ($rawLine in $lines) {
+            $line = [string]$rawLine
+            $line = $line.Trim()
+            if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith('#')) { continue }
+            if ($line -match '^([0-9a-fA-F]{64})[ \t]+\*?(.+?)[ \t]*$') {
+                $digest = $Matches[1].ToLowerInvariant()
+                $entryName = $Matches[2]
+                if ($entryName -eq $Filename -or $entryName -eq "./${Filename}") {
+                    if (-not [string]::IsNullOrWhiteSpace($found) -and $found -ne $digest) {
+                        throw "error: conflicting SHA-256 entries for ${Filename} in SHA256SUMS.txt."
+                    }
+                    $found = $digest
+                }
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($found)) {
+            throw "error: missing SHA-256 entry for ${Filename} in SHA256SUMS.txt."
+        }
+        return $found
+    }
+
+    function Assert-RayWheelSha256 {
+        param(
+            [string]$WheelPath,
+            [string]$SumsPath,
+            [string]$Filename
+        )
+        $expected = Get-RayExpectedSha256 $SumsPath $Filename
+        $actual = (Get-FileHash -LiteralPath $WheelPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) {
+            throw "error: SHA-256 mismatch for ${Filename}: expected ${expected}, got ${actual}."
+        }
     }
 
     function Add-PathFront {
@@ -224,12 +442,13 @@ param(
     function Resolve-GitHubSpec {
         param([string]$Tag)
         $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
-        if (-not [string]::IsNullOrWhiteSpace($Tag)) {
-            if ($hasGit) { return "${RepoUrl}@${Tag}" }
-            return "${ArchiveBase}/tags/${Tag}.zip"
+        if (-not $hasGit) {
+            throw "error: git is required to fall back to source install for ${Tag}."
         }
-        if ($hasGit) { return $RepoUrl }
-        return "${ArchiveBase}/heads/main.zip"
+        if (-not [string]::IsNullOrWhiteSpace($Tag)) {
+            return "${RepoUrl}@${Tag}"
+        }
+        return $RepoUrl
     }
 
     function Find-GitBash {
@@ -300,15 +519,28 @@ param(
         $Extra = 'all'
     }
 
+    Test-RayRepoSlug $RepoSlug
+
     $ReqVersion = $Version
     if ([string]::IsNullOrWhiteSpace($ReqVersion) -and -not [string]::IsNullOrWhiteSpace($env:RAY_VERSION)) {
         $ReqVersion = $env:RAY_VERSION
+    }
+    $ReqRef = $Ref
+    if ([string]::IsNullOrWhiteSpace($ReqRef) -and -not [string]::IsNullOrWhiteSpace($env:RAY_REF)) {
+        $ReqRef = $env:RAY_REF
     }
 
     $ForceGitHub = [bool]$GitHub
     $VersionTag = ''
     if (-not [string]::IsNullOrWhiteSpace($ReqVersion)) {
         $VersionTag = Normalize-RayTag $ReqVersion
+        $ForceGitHub = $true
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ReqRef)) {
+        $ReqRef = $ReqRef.Trim()
+        if ($ReqRef.Contains('..') -or $ReqRef -match '[^A-Za-z0-9._/+:-]') {
+            throw "error: invalid git ref: ${ReqRef}"
+        }
         $ForceGitHub = $true
     }
 
@@ -321,16 +553,34 @@ param(
 
     $CallerPath = $env:Path
     $Spec = $env:FREEHAND_INSTALL_SPEC
+    $UseWheelRelease = $false
     if ([string]::IsNullOrWhiteSpace($Spec)) {
         if ($ForceGitHub) {
-            $Spec = Resolve-GitHubSpec $VersionTag
+            if (-not [string]::IsNullOrWhiteSpace($ReqRef)) {
+                if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+                    throw "error: git is required to install from non-release ref: ${ReqRef}"
+                }
+                $Spec = "${RepoUrl}@${ReqRef}"
+            } else {
+                $UseWheelRelease = $true
+            }
         } elseif (-not [string]::IsNullOrWhiteSpace($PSScriptRoot) -and
                   (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'pyproject.toml')) -and
                   (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'src\freehand\__init__.py'))) {
             $Spec = $PSScriptRoot
         } else {
-            $Spec = Resolve-GitHubSpec $VersionTag
+            $UseWheelRelease = $true
         }
+    }
+
+    if ($Editable -and $UseWheelRelease) {
+        if ($IsZh) {
+            throw (Format-RayText (
+                    '\u9519\u8bef\uff1a-Editable \u9700\u8981\u672c\u5730\u6e90\u7801\u76ee\u5f55\uff0c\u5f53\u524d' +
+                    '\u4e3a GitHub Release \u5b89\u88c5\u3002'
+                ))
+        }
+        throw 'error: -Editable requires a local checkout path, got GitHub Release install.'
     }
 
     $IsRemote = ($Spec -match '^(git\+|https?://|ssh://)')
@@ -344,8 +594,13 @@ param(
         throw "error: -Editable requires a local checkout path, got: ${Spec}"
     }
 
+    $ExtraSuffix = ''
+    if (-not [string]::IsNullOrWhiteSpace($Extra)) {
+        $ExtraSuffix = "[${Extra}]"
+    }
+
     $InstallSpec = $Spec
-    if (-not [string]::IsNullOrWhiteSpace($Extra) -and $InstallSpec -notmatch '\[[^\]]+\]') {
+    if (-not $UseWheelRelease -and -not [string]::IsNullOrWhiteSpace($Extra) -and $InstallSpec -notmatch '\[[^\]]+\]') {
         if ($IsRemote) {
             $InstallSpec = "${DistName}[${Extra}] @ ${Spec}"
         } else {
@@ -401,7 +656,22 @@ param(
         if (-not $HasUv -and -not $NoAutoUv) {
             Write-Host 'irm https://astral.sh/uv/install.ps1 | iex'
         }
-        Write-Host ("uv " + (Format-DisplayArgs $UvArgs))
+        if ($UseWheelRelease) {
+            if (-not [string]::IsNullOrWhiteSpace($VersionTag)) {
+                $dryTag = $VersionTag
+                $dryVer = Convert-TagToVersion $VersionTag
+            } else {
+                $dryTag = '<latest>'
+                $dryVer = '<ver>'
+                Write-Host "resolve latest tag via ${GitHubBase}/${RepoSlug}/releases/latest (API fallback: ${ApiBase}/repos/${RepoSlug}/releases/latest)"
+            }
+            $dryWhl = "${WheelPrefix}-${dryVer}-py3-none-any.whl"
+            Write-Host "download ${GitHubBase}/${RepoSlug}/releases/download/${dryTag}/${dryWhl}"
+            Write-Host "verify SHA-256 against ${GitHubBase}/${RepoSlug}/releases/download/${dryTag}/SHA256SUMS.txt"
+            Write-Host "uv tool install --force --reinstall --no-cache --python `"${PythonSpec}`" `"<tmp>\${dryWhl}${ExtraSuffix}`""
+        } else {
+            Write-Host ("uv " + (Format-DisplayArgs $UvArgs))
+        }
         Write-Host 'uv tool update-shell'
         Write-Host 'ray --version'
         if (-not $SkipSetup) {
@@ -448,16 +718,70 @@ param(
         }
     }
 
-    $global:LASTEXITCODE = 0
-    & uv @UvArgs
-    if ($LASTEXITCODE -ne 0) {
-        if ($IsZh) {
-            throw (Format-RayText (
-                    '\u9519\u8bef\uff1auv \u5b89\u88c5 Ray\uff08\u6587\u9cd0\uff09\u5931\u8d25\uff08\u9000\u51fa\u7801' +
-                    ' {0}\uff09\u3002'
-                ) @($LASTEXITCODE))
+    if ($UseWheelRelease) {
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ray-install-" + [System.Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        try {
+            if ([string]::IsNullOrWhiteSpace($VersionTag)) {
+                $VersionTag = Resolve-RayLatestTag $RepoSlug $GitHubBase $ApiBase
+            }
+            $wheelVer = Convert-TagToVersion $VersionTag
+            $wheelName = "${WheelPrefix}-${wheelVer}-py3-none-any.whl"
+            $wheelPath = Join-Path $tmpDir $wheelName
+            $wheelUrl = "${GitHubBase}/${RepoSlug}/releases/download/${VersionTag}/${wheelName}"
+            $sumsPath = Join-Path $tmpDir 'SHA256SUMS.txt'
+            $sumsUrl = "${GitHubBase}/${RepoSlug}/releases/download/${VersionTag}/SHA256SUMS.txt"
+
+            $wheelStatus = Invoke-RayDownload $wheelUrl $wheelPath 180
+            if ($wheelStatus -eq 404) {
+                if (Get-Command git -ErrorAction SilentlyContinue) {
+                    Write-Host "Release wheel ${wheelName} not found (HTTP 404); falling back to git source ${RepoUrl}@${VersionTag}..."
+                    $gitSpec = "${RepoUrl}@${VersionTag}"
+                    if (-not [string]::IsNullOrWhiteSpace($Extra)) {
+                        $gitSpec = "${DistName}[${Extra}] @ ${gitSpec}"
+                    }
+                    $UvArgs = @('tool', 'install', '--force', '--reinstall', '--no-cache', '--python', $PythonSpec, $gitSpec)
+                } else {
+                    throw "error: release asset ${wheelName} not found (HTTP 404) at ${wheelUrl}, and git is not installed."
+                }
+            } else {
+                $sumsStatus = Invoke-RayDownload $sumsUrl $sumsPath 60
+                if ($sumsStatus -ne 200) {
+                    throw (Format-RayProxyHint 'error: failed to download SHA256SUMS.txt; aborting before install' "HTTP ${sumsStatus} from ${sumsUrl}")
+                }
+                Assert-RayWheelSha256 $wheelPath $sumsPath $wheelName
+                $wheelSpec = "${wheelPath}${ExtraSuffix}"
+                $UvArgs = @('tool', 'install', '--force', '--reinstall', '--no-cache', '--python', $PythonSpec, $wheelSpec)
+            }
+
+            $global:LASTEXITCODE = 0
+            & uv @UvArgs
+            if ($LASTEXITCODE -ne 0) {
+                if ($IsZh) {
+                    throw (Format-RayText (
+                            '\u9519\u8bef\uff1auv \u5b89\u88c5 Ray\uff08\u6587\u9cd0\uff09\u5931\u8d25\uff08\u9000\u51fa\u7801' +
+                            ' {0}\uff09\u3002'
+                        ) @($LASTEXITCODE))
+                }
+                throw "error: uv could not install Ray (exit code ${LASTEXITCODE})."
+            }
+        } finally {
+            if (Test-Path -LiteralPath $tmpDir) {
+                Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
-        throw "error: uv could not install Ray (exit code ${LASTEXITCODE})."
+    } else {
+        $global:LASTEXITCODE = 0
+        & uv @UvArgs
+        if ($LASTEXITCODE -ne 0) {
+            if ($IsZh) {
+                throw (Format-RayText (
+                        '\u9519\u8bef\uff1auv \u5b89\u88c5 Ray\uff08\u6587\u9cd0\uff09\u5931\u8d25\uff08\u9000\u51fa\u7801' +
+                        ' {0}\uff09\u3002'
+                    ) @($LASTEXITCODE))
+            }
+            throw "error: uv could not install Ray (exit code ${LASTEXITCODE})."
+        }
     }
 
     $binDir = ''

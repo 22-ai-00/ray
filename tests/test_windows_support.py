@@ -431,11 +431,11 @@ function uv {
 }
 
 $ErrorActionPreference = 'Continue'
-$latin1 | Invoke-Expression
+& ([scriptblock]::Create($latin1)) -Ref main
 if ($ErrorActionPreference -ne 'Continue') {
     throw "iex leaked ErrorActionPreference: $ErrorActionPreference"
 }
-$expectedUv = 'tool install --force --python >=3.11 freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git'
+$expectedUv = 'tool install --force --python >=3.11 freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git@main'
 if (($script:uvSeen -join ';') -ne $expectedUv) {
     throw "Unexpected uv args from iex: $($script:uvSeen -join ';')"
 }
@@ -466,7 +466,8 @@ $env:RAY_LANG = 'en'
         assert "Ray（文鳐）已安装到 C:\\Ray Test Bin。" in res.stdout, res.stdout
         assert "宿主机能力检测：" in res.stdout, res.stdout
         assert "快速开始（Ray / 文鳐" in res.stdout, res.stdout
-        assert "--reinstall --upgrade" in res.stdout and "v0.2.28" in res.stdout, res.stdout
+        assert "--reinstall --no-cache" in res.stdout and "v0.2.28" in res.stdout, res.stdout
+        assert "SHA256SUMS.txt" in res.stdout, res.stdout
         assert "用法：install.ps1 [选项]" in res.stdout, res.stdout
         assert "Usage: install.ps1 [options]" in res.stdout, res.stdout
 

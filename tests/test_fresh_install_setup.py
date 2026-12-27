@@ -77,7 +77,7 @@ def test_install_sh_syntax_and_dry_run_flags(tmp_path):
     assert 'uv tool install --force --python ">=3.11"' in local.stdout
     assert "[all]" in local.stdout
 
-    # --github with git present selects git+https URL.
+    # --github defaults to wheel-first GitHub Release download + SHA-256 verification (no git required).
     git_bin = tmp_path / "git-bin"
     git_bin.mkdir()
     fake_git = git_bin / "git"
@@ -85,12 +85,15 @@ def test_install_sh_syntax_and_dry_run_flags(tmp_path):
     fake_git.chmod(0o755)
     gh_git = _run_install("--dry-run", "--github", path_env=f"{uv_bin}:{git_bin}", home_dir=fake_home)
     assert gh_git.returncode == 0
-    assert "git+https://github.com/22-ai-00/ray.git" in gh_git.stdout
+    assert "SHA256SUMS.txt" in gh_git.stdout
+    assert "--no-cache" in gh_git.stdout
+    assert "git+https://" not in gh_git.stdout
 
-    # --github without git falls back cleanly to the GitHub tarball URL.
+    # --github without git uses the exact same wheel-first flow without falling back to git/tarball.
     gh_nogit = _run_install("--dry-run", "--github", path_env=str(uv_bin), home_dir=fake_home)
     assert gh_nogit.returncode == 0
-    assert "https://github.com/22-ai-00/ray/archive/refs/heads/main.tar.gz" in gh_nogit.stdout
+    assert "SHA256SUMS.txt" in gh_nogit.stdout
+    assert "--no-cache" in gh_nogit.stdout
     assert "git+https://" not in gh_nogit.stdout
 
     # Missing uv auto-installs in dry-run unless --no-auto-uv is passed.
@@ -588,7 +591,8 @@ def test_install_sh_posix_wget_xdg_and_linux_capabilities(tmp_path):
     assert wget_dry.returncode == 0
     assert "wget -qO- https://astral.sh/uv/install.sh | sh" in wget_dry.stdout
     assert "curl -LsSf" not in wget_dry.stdout
-    assert "https://github.com/22-ai-00/ray/archive/refs/heads/main.tar.gz" in wget_dry.stdout
+    assert "SHA256SUMS.txt" in wget_dry.stdout
+    assert "--no-cache" in wget_dry.stdout
 
     wget_real = subprocess.run(
         [runner_sh, str(INSTALL_SH), "--no-setup"],

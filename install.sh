@@ -15,12 +15,20 @@
 #   ./install.sh --no-channels    # core + Telegram + Email only (no extra deps)
 #   ./install.sh --editable       # editable install for local development
 #
-# Override the package source with FREEHAND_INSTALL_SPEC=<path-or-git-url> or RAY_VERSION=<vX.Y.Z>.
+# Override the package source with FREEHAND_INSTALL_SPEC=<path-or-git-url>, RAY_VERSION=<vX.Y.Z>,
+# RAY_REF=<branch-or-sha>, or RAY_GITHUB_REPO=<owner/repo>.
 set -eu
 
-REPO_URL="git+https://github.com/22-ai-00/ray.git"
-TARBALL_URL="https://github.com/22-ai-00/ray/archive/refs/heads/main.tar.gz"
+REPO_SLUG="${RAY_GITHUB_REPO:-${FREEHAND_UPDATE_REPO:-22-ai-00/ray}}"
+REPO_SLUG="${REPO_SLUG#/}"
+REPO_SLUG="${REPO_SLUG%/}"
+GITHUB_BASE="${RAY_GITHUB_BASE_URL:-https://github.com}"
+GITHUB_BASE="${GITHUB_BASE%/}"
+API_BASE="${RAY_GITHUB_API_BASE:-https://api.github.com}"
+API_BASE="${API_BASE%/}"
+REPO_URL="git+${GITHUB_BASE}/${REPO_SLUG}.git"
 DIST_NAME="freehand-ai"
+WHEEL_PREFIX="freehand_ai"
 PYTHON_SPEC=">=3.11"
 EXTRA="all"
 EDITABLE=0
@@ -31,7 +39,20 @@ NO_SETUP=0
 NO_AUTO_UV=0
 UPGRADE=0
 REQ_VERSION="${RAY_VERSION:-}"
+REQ_REF="${RAY_REF:-}"
 FROM_BACKUP=""
+TMP_DIR=""
+CR="$(printf '\r')"
+
+_cleanup_tmp() {
+    if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
+        rm -rf "$TMP_DIR" 2>/dev/null || true
+    fi
+}
+trap _cleanup_tmp EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 _lang_from_token() {
     _raw="${1:-}"
@@ -174,8 +195,9 @@ usage() {
   --no-channels         跳过可选通道依赖（Telegram 与 Email 保持纯标准库）
   --no-feishu           --no-channels 的别名
   --editable            以可编辑模式安装本地源码目录
-  --github              从 GitHub 安装，而非当前本地目录
+  --github              从 GitHub Release 下载校验后的 wheel 安装（无需 git）
   --version <vX.Y.Z>    安装指定发布标签（也可通过 RAY_VERSION=<vX.Y.Z> 指定）
+  --ref <ref>           从指定 Git 分支或提交安装（需要 git，也可设置 RAY_REF）
   --upgrade             平滑升级已有 uv tool 安装（不修改 ~/.ray-fh）
   --setup               安装完成后自动运行 `ray setup`
   --no-setup            跳过安装后的 `ray setup` 引导提示
@@ -194,8 +216,9 @@ Options:
   --no-channels         Skip optional channel dependencies (Telegram + Email remain stdlib)
   --no-feishu           Alias for --no-channels
   --editable            Install a local checkout in editable mode
-  --github              Install from GitHub instead of the current checkout
+  --github              Install verified release wheel from GitHub (no git required)
   --version <vX.Y.Z>    Install a specific release tag (or set RAY_VERSION=<vX.Y.Z>)
+  --ref <ref>           Install from a Git branch or commit ref (requires git; or set RAY_REF)
   --upgrade             Upgrade an existing uv tool install cleanly without touching ~/.ray-fh
   --setup               Run `ray setup` automatically after install
   --no-setup            Skip the post-install `ray setup` prompt/handoff
@@ -224,31 +247,374 @@ prepend_path() {
     esac
 }
 
-normalize_tag() {
-    raw="$1"
-    case "$raw" in
-        *[!A-Za-z0-9._+-]*|"")
-            echo "error: invalid version tag: $raw" >&2
+validate_repo_slug() {
+    case "$1" in
+        */*/*|/*|*/|""|*".."*)
+            echo "error: invalid repository slug: $1 (expected owner/repo)" >&2
             exit 2
             ;;
-        v*) printf '%s\n' "$raw" ;;
-        [0-9]*) printf 'v%s\n' "$raw" ;;
-        *) printf '%s\n' "$raw" ;;
+        *[!A-Za-z0-9._/-]*)
+            echo "error: invalid repository slug: $1 (expected owner/repo)" >&2
+            exit 2
+            ;;
+        */*) ;;
+        *)
+            echo "error: invalid repository slug: $1 (expected owner/repo)" >&2
+            exit 2
+            ;;
     esac
 }
 
-resolve_github_spec() {
-    tag="${1:-}"
-    if [ -n "$tag" ]; then
-        if command -v git >/dev/null 2>&1; then
-            printf '%s@%s\n' "$REPO_URL" "$tag"
-        else
-            printf 'https://github.com/22-ai-00/ray/archive/refs/tags/%s.tar.gz\n' "$tag"
+normalize_tag() {
+    raw="$1"
+    case "$raw" in
+        *[!A-Za-z0-9._+-]*|""|*".."*)
+            echo "error: invalid version tag: $raw" >&2
+            exit 2
+            ;;
+        v[0-9]*) printf '%s\n' "$raw" ;;
+        V[0-9]*) printf 'v%s\n' "${raw#V}" ;;
+        [0-9]*) printf 'v%s\n' "$raw" ;;
+        *)
+            echo "error: invalid version tag: $raw" >&2
+            exit 2
+            ;;
+    esac
+}
+
+tag_to_version() {
+    _t="$1"
+    case "$_t" in
+        v[0-9]*) printf '%s\n' "${_t#v}" ;;
+        V[0-9]*) printf '%s\n' "${_t#V}" ;;
+        *) printf '%s\n' "$_t" ;;
+    esac
+}
+
+_proxy_hint() {
+    echo "hint: check your network connection and proxy env vars (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY)." >&2
+}
+
+_make_tmp_dir() {
+    if command -v mktemp >/dev/null 2>&1; then
+        mktemp -d "${TMPDIR:-/tmp}/ray-install.XXXXXX"
+        return 0
+    fi
+    _td="${TMPDIR:-/tmp}/ray-install.$$"
+    _i=0
+    while [ -e "$_td" ]; do
+        _i=$((_i + 1))
+        _td="${TMPDIR:-/tmp}/ray-install.$$.${_i}"
+    done
+    mkdir -m 700 "$_td"
+    printf '%s\n' "$_td"
+}
+
+_trim_ws() {
+    _s="$1"
+    _s="${_s%"$CR"}"
+    while :; do
+        case "$_s" in
+            " "*|"	"*) _s="${_s#?}" ;;
+            *) break ;;
+        esac
+    done
+    while :; do
+        case "$_s" in
+            *" "|*"	") _s="${_s%?}" ;;
+            *) break ;;
+        esac
+    done
+    printf '%s' "$_s"
+}
+
+_parse_location_header() {
+    _hfile="$1"
+    _loc=""
+    [ -r "$_hfile" ] || return 1
+    while IFS= read -r _ln || [ -n "$_ln" ]; do
+        _ln="${_ln%"$CR"}"
+        case "$_ln" in
+            [Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:*)
+                _loc="$(_trim_ws "${_ln#*:}")"
+                ;;
+        esac
+    done < "$_hfile"
+    [ -n "$_loc" ] || return 1
+    printf '%s\n' "$_loc"
+}
+
+_parse_last_http_status() {
+    _hfile="$1"
+    _last=""
+    [ -r "$_hfile" ] || return 1
+    while IFS= read -r _ln || [ -n "$_ln" ]; do
+        _ln="${_ln%"$CR"}"
+        case "$_ln" in
+            *"HTTP/"*" "[0-9][0-9][0-9]*)
+                _rest="${_ln#*HTTP/}"
+                _rest="${_rest#* }"
+                _code="${_rest%% *}"
+                case "$_code" in
+                    [0-9][0-9][0-9]) _last="$_code" ;;
+                esac
+                ;;
+        esac
+    done < "$_hfile"
+    [ -n "$_last" ] || return 1
+    printf '%s\n' "$_last"
+}
+
+_extract_tag_from_location() {
+    _u="$1"
+    _u="${_u%%\?*}"
+    _u="${_u%%#*}"
+    _u="${_u%/}"
+    case "$_u" in
+        */tag/*)
+            _cand="${_u##*/tag/}"
+            case "$_cand" in
+                ""|*/*|*".."*) return 1 ;;
+            esac
+            normalize_tag "$_cand"
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+_extract_tag_from_api_json() {
+    _jfile="$1"
+    [ -r "$_jfile" ] || return 1
+    _raw_tag=""
+    if command -v python3 >/dev/null 2>&1; then
+        _raw_tag="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("tag_name",""))' "$_jfile" 2>/dev/null || true)"
+    elif command -v python >/dev/null 2>&1; then
+        _raw_tag="$(python -c 'import json,sys; d=json.load(open(sys.argv[1], "rb")); print(d.get("tag_name",""))' "$_jfile" 2>/dev/null || true)"
+    elif command -v sed >/dev/null 2>&1; then
+        _tab="$(printf '\t')"
+        _raw_tag="$(sed -n "s/.*\"tag_name\"[ ${_tab}]*:[ ${_tab}]*\"\([^\"]*\)\".*/\1/p" "$_jfile" | sed -n '1p' 2>/dev/null || true)"
+    fi
+    _raw_tag="$(_trim_ws "${_raw_tag:-}")"
+    [ -n "$_raw_tag" ] || return 1
+    normalize_tag "$_raw_tag"
+}
+
+_http_get_headers_no_redirect() {
+    _url="$1"
+    _hdr_out="$2"
+    if [ "$uv_fetch" = "curl" ]; then
+        _code="$(curl -sS -o /dev/null -D "$_hdr_out" -w '%{http_code}' --connect-timeout 20 --max-time 60 "$_url")" || return 1
+        printf '%s\n' "$_code"
+        return 0
+    fi
+    if [ "$uv_fetch" = "wget" ]; then
+        _wrc=0
+        wget -q --server-response --max-redirect=0 --timeout=30 -O /dev/null "$_url" 2>"$_hdr_out" || _wrc=$?
+        if _code="$(_parse_last_http_status "$_hdr_out")"; then
+            printf '%s\n' "$_code"
+            return 0
         fi
-    elif command -v git >/dev/null 2>&1; then
-        printf '%s\n' "$REPO_URL"
+        if [ "$_wrc" -eq 0 ]; then
+            printf '200\n'
+            return 0
+        fi
+        return 1
+    fi
+    return 1
+}
+
+_http_download() {
+    _url="$1"
+    _dest="$2"
+    _max_t="${3:-180}"
+    if [ "$uv_fetch" = "curl" ]; then
+        _code="$(curl -sSL -o "$_dest" -w '%{http_code}' --connect-timeout 20 --max-time "$_max_t" "$_url")" || return 1
+        printf '%s\n' "$_code"
+        return 0
+    fi
+    if [ "$uv_fetch" = "wget" ]; then
+        _werr="${TMP_DIR}/wget_dl.log"
+        _wrc=0
+        wget -q --server-response --timeout="$_max_t" -O "$_dest" "$_url" 2>"$_werr" || _wrc=$?
+        if _code="$(_parse_last_http_status "$_werr")"; then
+            printf '%s\n' "$_code"
+            return 0
+        fi
+        if [ "$_wrc" -eq 0 ]; then
+            printf '200\n'
+            return 0
+        fi
+        return 1
+    fi
+    return 1
+}
+
+_resolve_latest_tag() {
+    _latest_url="${GITHUB_BASE}/${REPO_SLUG}/releases/latest"
+    _hdr_file="${TMP_DIR}/latest.headers"
+    _api_file="${TMP_DIR}/latest.json"
+    _status=""
+    _redir_err=""
+
+    if _status="$(_http_get_headers_no_redirect "$_latest_url" "$_hdr_file")"; then
+        case "$_status" in
+            301|302|303|307|308)
+                if _loc="$(_parse_location_header "$_hdr_file")"; then
+                    if _tag="$(_extract_tag_from_location "$_loc")"; then
+                        printf '%s\n' "$_tag"
+                        return 0
+                    fi
+                    _redir_err="redirect location did not end with /tag/<tag>: ${_loc}"
+                else
+                    _redir_err="HTTP ${_status} redirect without Location header"
+                fi
+                ;;
+            *)
+                _redir_err="unexpected HTTP ${_status} from ${_latest_url}"
+                ;;
+        esac
     else
-        printf '%s\n' "$TARBALL_URL"
+        _redir_err="network error fetching ${_latest_url}"
+    fi
+
+    _api_url="${API_BASE}/repos/${REPO_SLUG}/releases/latest"
+    _api_status=""
+    if ! _api_status="$(_http_download "$_api_url" "$_api_file" 60)"; then
+        echo "error: failed to resolve latest release for ${REPO_SLUG} (${_redir_err}; API request failed)." >&2
+        _proxy_hint
+        return 1
+    fi
+    if [ "$_api_status" != "200" ]; then
+        echo "error: failed to resolve latest release for ${REPO_SLUG} (HTTP ${_api_status} from ${_api_url}; ${_redir_err})." >&2
+        _proxy_hint
+        return 1
+    fi
+    if _tag="$(_extract_tag_from_api_json "$_api_file")"; then
+        printf '%s\n' "$_tag"
+        return 0
+    fi
+    echo "error: GitHub Releases API response for ${REPO_SLUG} did not contain a valid tag_name." >&2
+    _proxy_hint
+    return 1
+}
+
+_lower_hex() {
+    printf '%s' "$1" | tr 'A-F' 'a-f'
+}
+
+_is_sha256_hex() {
+    _h="$1"
+    [ "${#_h}" -eq 64 ] || return 1
+    case "$_h" in
+        *[!0-9a-fA-F]*) return 1 ;;
+    esac
+    return 0
+}
+
+_parse_sha256sums() {
+    _sfile="$1"
+    _target="$2"
+    _found=""
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        _line="$(_trim_ws "$_line")"
+        case "$_line" in
+            ""|"#"*) continue ;;
+        esac
+        _digest=""
+        _rest=""
+        case "$_line" in
+            *"	"*)
+                _digest="${_line%%	*}"
+                _rest="${_line#*	}"
+                case "$_digest" in
+                    *" "*)
+                        _digest="${_line%% *}"
+                        _rest="${_line#* }"
+                        ;;
+                esac
+                ;;
+            *" "*)
+                _digest="${_line%% *}"
+                _rest="${_line#* }"
+                ;;
+            *) continue ;;
+        esac
+        _is_sha256_hex "$_digest" || continue
+        _rest="$(_trim_ws "$_rest")"
+        _rest="${_rest#\*}"
+        _rest="$(_trim_ws "$_rest")"
+        if [ "$_rest" = "$_target" ] || [ "$_rest" = "./${_target}" ]; then
+            _dl="$(_lower_hex "$_digest")"
+            if [ -n "$_found" ] && [ "$_found" != "$_dl" ]; then
+                echo "error: conflicting SHA-256 entries for ${_target} in SHA256SUMS.txt." >&2
+                return 1
+            fi
+            _found="$_dl"
+        fi
+    done < "$_sfile"
+    if [ -z "$_found" ]; then
+        echo "error: missing SHA-256 entry for ${_target} in SHA256SUMS.txt." >&2
+        return 1
+    fi
+    printf '%s\n' "$_found"
+}
+
+_compute_sha256() {
+    _fpath="$1"
+    if command -v shasum >/dev/null 2>&1; then
+        _out="$(shasum -a 256 "$_fpath")" || return 1
+        _lower_hex "${_out%% *}"
+        printf '\n'
+        return 0
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        _out="$(sha256sum "$_fpath")" || return 1
+        _lower_hex "${_out%% *}"
+        printf '\n'
+        return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        _out="$(python3 -c 'import hashlib,sys; h=hashlib.sha256(); f=open(sys.argv[1],"rb"); [h.update(b) for b in iter(lambda:f.read(65536),b"")]; f.close(); print(h.hexdigest())' "$_fpath")" || return 1
+        _lower_hex "$_out"
+        printf '\n'
+        return 0
+    fi
+    if command -v python >/dev/null 2>&1; then
+        _out="$(python -c 'import hashlib,sys; h=hashlib.sha256(); f=open(sys.argv[1],"rb"); [h.update(b) for b in iter(lambda:f.read(65536),b"")]; f.close(); print(h.hexdigest())' "$_fpath")" || return 1
+        _lower_hex "$_out"
+        printf '\n'
+        return 0
+    fi
+    echo "error: need shasum, sha256sum, python3, or python to verify SHA-256 checksum." >&2
+    return 1
+}
+
+_verify_wheel_sha256() {
+    _wpath="$1"
+    _sfile="$2"
+    _wname="$3"
+    _expected="$(_parse_sha256sums "$_sfile" "$_wname")" || return 1
+    _actual="$(_compute_sha256 "$_wpath")" || return 1
+    _actual="$(_trim_ws "$_actual")"
+    if [ "$_actual" != "$_expected" ]; then
+        echo "error: SHA-256 mismatch for ${_wname}: expected ${_expected}, got ${_actual}." >&2
+        return 1
+    fi
+    return 0
+}
+
+_build_git_install_spec() {
+    _git_ref="${1:-}"
+    if [ -n "$_git_ref" ]; then
+        _base_url="${REPO_URL}@${_git_ref}"
+    else
+        _base_url="${REPO_URL}"
+    fi
+    if [ -n "$EXTRA" ]; then
+        printf '%s[%s] @ %s\n' "$DIST_NAME" "$EXTRA" "$_base_url"
+    else
+        printf '%s\n' "$_base_url"
     fi
 }
 
@@ -273,6 +639,23 @@ while [ "$#" -gt 0 ]; do
             REQ_VERSION="${1#--version=}"
             if [ -z "$REQ_VERSION" ]; then
                 echo "error: --version requires a release tag (e.g. v0.2.0)" >&2
+                exit 2
+            fi
+            FORCE_GITHUB=1
+            ;;
+        --ref)
+            if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+                echo "error: --ref requires a git branch or commit ref" >&2
+                exit 2
+            fi
+            REQ_REF="$2"
+            FORCE_GITHUB=1
+            shift
+            ;;
+        --ref=*)
+            REQ_REF="${1#--ref=}"
+            if [ -z "$REQ_REF" ]; then
+                echo "error: --ref requires a git branch or commit ref" >&2
                 exit 2
             fi
             FORCE_GITHUB=1
@@ -310,27 +693,53 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
+validate_repo_slug "$REPO_SLUG"
+
 version_tag=""
 if [ -n "$REQ_VERSION" ]; then
     version_tag="$(normalize_tag "$REQ_VERSION")"
     FORCE_GITHUB=1
 fi
+if [ -n "$REQ_REF" ]; then
+    case "$REQ_REF" in
+        *[!A-Za-z0-9._/+:-]*|""|*".."*)
+            echo "error: invalid git ref: $REQ_REF" >&2
+            exit 2
+            ;;
+    esac
+    FORCE_GITHUB=1
+fi
 
 caller_path="${PATH:-}"
 spec="${FREEHAND_INSTALL_SPEC:-}"
+use_wheel_release=0
 if [ -z "$spec" ]; then
     if [ "$FORCE_GITHUB" -eq 1 ]; then
-        spec="$(resolve_github_spec "$version_tag")"
+        if [ -n "$REQ_REF" ]; then
+            if command -v git >/dev/null 2>&1; then
+                spec="${REPO_URL}@${REQ_REF}"
+            else
+                echo "error: git is required to install from non-release ref: ${REQ_REF}" >&2
+                exit 1
+            fi
+        else
+            use_wheel_release=1
+        fi
     elif [ -f "$0" ]; then
         script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
         if [ -f "$script_dir/pyproject.toml" ] && [ -f "$script_dir/src/freehand/__init__.py" ]; then
             spec="$script_dir"
         else
-            spec="$(resolve_github_spec "$version_tag")"
+            use_wheel_release=1
         fi
     else
-        spec="$(resolve_github_spec "$version_tag")"
+        use_wheel_release=1
     fi
+fi
+
+if [ "$EDITABLE" -eq 1 ] && [ "$use_wheel_release" -eq 1 ]; then
+    echo "error: --editable requires a local checkout path, got GitHub Release install." >&2
+    exit 2
 fi
 
 is_remote=0
@@ -343,8 +752,13 @@ if [ "$EDITABLE" -eq 1 ] && [ "$is_remote" -eq 1 ]; then
     exit 2
 fi
 
-install_spec="$spec"
+extra_suffix=""
 if [ -n "$EXTRA" ]; then
+    extra_suffix="[${EXTRA}]"
+fi
+
+install_spec="$spec"
+if [ "$use_wheel_release" -eq 0 ] && [ -n "$EXTRA" ]; then
     case "$install_spec" in
         *"["*"]"*) ;;
         *)
@@ -382,7 +796,20 @@ if [ "$DRY_RUN" -eq 1 ]; then
             echo "curl -LsSf https://astral.sh/uv/install.sh | sh"
         fi
     fi
-    if [ "$EDITABLE" -eq 1 ]; then
+    if [ "$use_wheel_release" -eq 1 ]; then
+        if [ -n "$version_tag" ]; then
+            _dry_tag="$version_tag"
+            _dry_ver="$(tag_to_version "$version_tag")"
+        else
+            _dry_tag="<latest>"
+            _dry_ver="<ver>"
+            echo "resolve latest tag via ${GITHUB_BASE}/${REPO_SLUG}/releases/latest (API fallback: ${API_BASE}/repos/${REPO_SLUG}/releases/latest)"
+        fi
+        _dry_whl="${WHEEL_PREFIX}-${_dry_ver}-py3-none-any.whl"
+        echo "download ${GITHUB_BASE}/${REPO_SLUG}/releases/download/${_dry_tag}/${_dry_whl}"
+        echo "verify SHA-256 against ${GITHUB_BASE}/${REPO_SLUG}/releases/download/${_dry_tag}/SHA256SUMS.txt"
+        echo "uv tool install --force --reinstall --no-cache --python \"$PYTHON_SPEC\" \"<tmp>/${_dry_whl}${extra_suffix}\""
+    elif [ "$EDITABLE" -eq 1 ]; then
         if [ "$UPGRADE" -eq 1 ]; then
             echo "uv tool install --force --reinstall --upgrade --python \"$PYTHON_SPEC\" --editable \"$install_spec\""
         else
@@ -444,7 +871,57 @@ if [ "$has_uv" -eq 0 ]; then
     fi
 fi
 
-if [ "$EDITABLE" -eq 1 ]; then
+if [ "$use_wheel_release" -eq 1 ]; then
+    if [ -z "$uv_fetch" ]; then
+        echo "error: curl or wget is required to download Ray release wheel." >&2
+        exit 1
+    fi
+    TMP_DIR="$(_make_tmp_dir)"
+    if [ -z "$version_tag" ]; then
+        version_tag="$(_resolve_latest_tag)" || exit 1
+    fi
+    wheel_ver="$(tag_to_version "$version_tag")"
+    wheel_name="${WHEEL_PREFIX}-${wheel_ver}-py3-none-any.whl"
+    wheel_path="${TMP_DIR}/${wheel_name}"
+    wheel_url="${GITHUB_BASE}/${REPO_SLUG}/releases/download/${version_tag}/${wheel_name}"
+    sums_path="${TMP_DIR}/SHA256SUMS.txt"
+    sums_url="${GITHUB_BASE}/${REPO_SLUG}/releases/download/${version_tag}/SHA256SUMS.txt"
+
+    wheel_status=""
+    if ! wheel_status="$(_http_download "$wheel_url" "$wheel_path" 180)"; then
+        echo "error: failed to download ${wheel_name} from ${wheel_url}." >&2
+        _proxy_hint
+        exit 1
+    fi
+    if [ "$wheel_status" = "404" ]; then
+        if command -v git >/dev/null 2>&1; then
+            echo "Release wheel ${wheel_name} not found (HTTP 404); falling back to git source ${REPO_URL}@${version_tag}..."
+            git_spec="$(_build_git_install_spec "$version_tag")"
+            uv tool install --force --reinstall --no-cache --python "$PYTHON_SPEC" "$git_spec"
+        else
+            echo "error: release asset ${wheel_name} not found (HTTP 404) at ${wheel_url}, and git is not installed." >&2
+            exit 1
+        fi
+    elif [ "$wheel_status" != "200" ]; then
+        echo "error: failed to download ${wheel_name} (HTTP ${wheel_status} from ${wheel_url})." >&2
+        _proxy_hint
+        exit 1
+    else
+        sums_status=""
+        if ! sums_status="$(_http_download "$sums_url" "$sums_path" 60)"; then
+            echo "error: failed to download SHA256SUMS.txt from ${sums_url}; aborting before install." >&2
+            _proxy_hint
+            exit 1
+        fi
+        if [ "$sums_status" != "200" ]; then
+            echo "error: failed to download SHA256SUMS.txt (HTTP ${sums_status} from ${sums_url}); aborting before install." >&2
+            _proxy_hint
+            exit 1
+        fi
+        _verify_wheel_sha256 "$wheel_path" "$sums_path" "$wheel_name" || exit 1
+        uv tool install --force --reinstall --no-cache --python "$PYTHON_SPEC" "${wheel_path}${extra_suffix}"
+    fi
+elif [ "$EDITABLE" -eq 1 ]; then
     if [ "$UPGRADE" -eq 1 ]; then
         uv tool install --force --reinstall --upgrade --python "$PYTHON_SPEC" --editable "$install_spec"
     else

@@ -2622,6 +2622,7 @@ def _build_systemd_update_script(
     health_timeout_s: int = 20,
     upgrade_privdrop_prefix: Sequence[str] | None = None,
     channel_check_cmd: Sequence[str] | None = None,
+    cleanup_paths: Sequence[Path | str] | None = None,
 ) -> str:
     ctl_prefix = shlex.quote(ctl) if scope == "system" else f"{shlex.quote(ctl)} --user"
     units_q = " ".join(shlex.quote(u) for u in units)
@@ -2629,6 +2630,10 @@ def _build_systemd_update_script(
     max_checks = max(1, int(health_timeout_s))
 
     lines: list[str] = []
+    clean_items = [str(p) for p in (cleanup_paths or ()) if str(p)]
+    if clean_items:
+        clean_cmd = "rm -rf -- " + " ".join(shlex.quote(p) for p in clean_items)
+        lines.append(f"trap {shlex.quote(clean_cmd)} EXIT")
     if delay_s > 0.0:
         lines.append(f"sleep {delay_s:.3f}")
     lines.extend([
@@ -2710,6 +2715,7 @@ def run_systemd_safe_update(
     channels_path: Path | None = None,
     verify_channels: bool = True,
     wait_timeout_s: float = 600.0,
+    cleanup_paths: Sequence[Path | str] | None = None,
     runner: CommandRunner | None = None,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -2892,6 +2898,7 @@ def run_systemd_safe_update(
         health_timeout_s=health_timeout_s,
         upgrade_privdrop_prefix=privdrop_prefix,
         channel_check_cmd=channel_check_cmd,
+        cleanup_paths=cleanup_paths,
     )
 
     run_cmd = [srun]

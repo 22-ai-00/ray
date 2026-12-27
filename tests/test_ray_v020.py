@@ -800,21 +800,24 @@ def test_install_sh_version_and_upgrade_dry_runs(tmp_path):
             env.update(extra)
         return subprocess.run(["/bin/sh", str(INSTALL_SH), *args], capture_output=True, text=True, check=False, env=env)
 
-    # --version with git -> git+...@v0.2.0
+    # --version with git -> wheel-first download + SHA-256 + --no-cache (no git required)
     v_git = _run("--dry-run", "--version", "v0.2.0", path=f"{uv_bin}:{git_bin}")
     assert v_git.returncode == 0
-    assert "git+https://github.com/22-ai-00/ray.git@v0.2.0" in v_git.stdout
+    assert "releases/download/v0.2.0/freehand_ai-0.2.0-py3-none-any.whl" in v_git.stdout
+    assert "SHA256SUMS.txt" in v_git.stdout
+    assert "--no-cache" in v_git.stdout
     assert "ray --version" in v_git.stdout
 
-    # --version without leading v + no git -> tags/v0.2.0.tar.gz
+    # --version without leading v + no git -> same wheel-first flow
     v_tar = _run("--dry-run", "--version=0.2.0", path=str(uv_bin))
     assert v_tar.returncode == 0
-    assert "https://github.com/22-ai-00/ray/archive/refs/tags/v0.2.0.tar.gz" in v_tar.stdout
+    assert "releases/download/v0.2.0/freehand_ai-0.2.0-py3-none-any.whl" in v_tar.stdout
+    assert "SHA256SUMS.txt" in v_tar.stdout
 
     # RAY_VERSION env var works identically.
     v_env = _run("--dry-run", path=f"{uv_bin}:{git_bin}", extra={"RAY_VERSION": "v0.2.0"})
     assert v_env.returncode == 0
-    assert "git+https://github.com/22-ai-00/ray.git@v0.2.0" in v_env.stdout
+    assert "releases/download/v0.2.0/freehand_ai-0.2.0-py3-none-any.whl" in v_env.stdout
 
     # --upgrade emits --reinstall --upgrade and preserves existing ~/.ray-fh.
     up = _run("--dry-run", "--upgrade", path=str(uv_bin))
