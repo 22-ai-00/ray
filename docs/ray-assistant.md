@@ -139,6 +139,30 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Worker Auto-Commit, Window-Aware Rolling & RSI Turn Budget (`v0.2.26`)
+
+- **Worker completion assistant-home auto-commit (PR #18)**: `WorkerManager` now commits an assistant-home Git
+  snapshot on normal worker completion and startup-reconciled `completed` workers (controlled by
+  `assistant.json["workers"]["auto_commit"]`, legacy `worker_auto_commit`, or `FREEHAND_WORKER_AUTO_COMMIT`,
+  default `true`). `AssistantHome.commit_turn()` gains `subject_prefix` and `extra_meta` with single-line
+  header sanitization, reserved-key protection, and slice-before-check protection against spoofing the
+  `bootstrap:` prefix, while completion finalization coordinates concurrent `cancel()`/`send()`/`_finalize_worker()`
+  calls with per-worker `_finalizing_events` and deadline-bounded waits.
+- **Window-aware `rolling` clamping & `context_full` self-healing (Issue 1)**: `rolling.effective_max_tokens()`
+  clamps `rolling.max_tokens` to stay below the resolved model's `context_window` minus reserve and safety margin
+  (or `70%` on smaller windows), leaving `rolling.max_tokens` unchanged when no positive integer window is known.
+  `should_rollover()` / `maybe_rollover()` accept `context_window`, `observed_tokens`, and `force_overflow`, and
+  `lifecycle.after_turn()` passes provider-observed context tokens and performs lossless rollover on `context_full`
+  without recording the failed turn as a completed reply.
+- **Custom model window capture & non-blocking hints (Issue 1)**: `probe_endpoint_models()` captures positive
+  window fields from `/models` responses and merges missing fields into `~/.freehand/models.json`; `ray model`
+  adds `--context-window <int>` and, together with `ray doctor` (including top-level `warnings` in `--json`
+  without changing `ok`/`issues`), prints a non-blocking hint when a non-subscription API model lacks a registered
+  `context_window`.
+- **Configurable `rsi.max_turns` with strict validation (Issue 2)**: `rsi.load_rsi_max_turns()` resolves
+  `FREEHAND_RSI_MAX_TURNS` > `assistant.json["rsi"]["max_turns"]` > `DEFAULT_RSI_MAX_TURNS` (`20`), and explicit
+  `max_turns` inputs reject `bool`, non-integers, and values `< 1` instead of silently falling back via `or 20`.
+
 ### Feishu Peer-Bot @Mention Allowlist & Loop Guard (`v0.2.25`)
 
 - **Opt-in peer-bot `@mention` allowlist in Feishu groups (PR #17)**: configure
