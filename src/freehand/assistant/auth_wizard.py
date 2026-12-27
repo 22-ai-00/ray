@@ -627,6 +627,39 @@ def _suggest_custom_profile_name(store: asst_providers.ProviderStore, api_base: 
     return f"custom-{idx}"
 
 
+def _extract_json_model_metadata(item: dict[str, Any]) -> dict[str, int]:
+    """Extract strictly positive non-bool integer window/output limits from a /models JSON item."""
+    meta: dict[str, int] = {}
+    top = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}
+    lim = item.get("limit") if isinstance(item.get("limit"), dict) else {}
+    window_candidates = (
+        item.get("context_window"),
+        item.get("context_length"),
+        item.get("max_model_len"),
+        item.get("max_context_length"),
+        item.get("input_token_limit"),
+        item.get("max_input_tokens"),
+        top.get("context_length"),
+        lim.get("context"),
+    )
+    for val in window_candidates:
+        if type(val) is int and 1 <= val <= 100_000_000:
+            meta["context_window"] = val
+            break
+    output_candidates = (
+        item.get("max_output_tokens"),
+        item.get("max_completion_tokens"),
+        item.get("output_token_limit"),
+        top.get("max_completion_tokens"),
+        lim.get("output"),
+    )
+    for val in output_candidates:
+        if type(val) is int and 1 <= val <= 100_000_000:
+            meta["max_output_tokens"] = val
+            break
+    return meta
+
+
 def probe_endpoint_models(
     api_base: str,
     *,
@@ -634,11 +667,13 @@ def probe_endpoint_models(
     api_key: str = "",
     api_key_env: str = "",
     timeout: float = 3.0,
-) -> list[str]:
+    include_metadata: bool = False,
+) -> list[str] | tuple[list[str], dict[str, dict[str, int]]]:
     """Best-effort GET `/models` probe (loopback proxy-safe, never logs credentials or raises)."""
+    empty: list[str] | tuple[list[str], dict[str, dict[str, int]]] = ([], {}) if include_metadata else []
     base = str(api_base or "").strip().rstrip("/")
     if not base:
-        return []
+        return empty
     token = str(api_key or "").strip()
     if not token and api_key_env.strip():
         env_name = api_key_env.strip()
@@ -661,7 +696,7 @@ def probe_endpoint_models(
             raw_bytes = resp.read(524_288)
         parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
     except Exception:  # noqa: BLE001
-        return []
+        return empty
     if isinstance(parsed, dict):
         items = parsed.get("data")
         if not isinstance(items, list):
@@ -671,13 +706,18 @@ def probe_endpoint_models(
     else:
         items = None
     if not isinstance(items, list):
-        return []
+        return empty
     out: list[str] = []
+    metadata: dict[str, dict[str, int]] = {}
     seen: set[str] = set()
     for item in items:
         mid = ""
         if isinstance(item, dict):
             mid = str(item.get("id") or item.get("slug") or item.get("name") or "").strip()
+            if mid:
+                extracted = _extract_json_model_metadata(item)
+                if extracted and mid not in metadata:
+                    metadata[mid] = extracted
         elif isinstance(item, str):
             mid = item.strip()
         if mid and mid not in seen:
@@ -685,7 +725,7 @@ def probe_endpoint_models(
             out.append(mid)
             if len(out) >= 50:
                 break
-    return out
+    return (out, metadata) if include_metadata else out
 
 
 def _run_custom_api_flow(
@@ -699,6 +739,7 @@ def _run_custom_api_flow(
     effort: str = "",
     engine: str = "",
     profile_name: str = "",
+    context_window: int | None = None,
     input_fn: Callable[[str], str],
     secret_fn: Callable[[str], str],
     output_fn: Callable[[str], None],
@@ -775,14 +816,18 @@ def _run_custom_api_flow(
 
     chosen_model = model.strip()
     discovered: list[str] = []
+    discovered_meta: dict[str, dict[str, int]] = {}
     if not chosen_model:
-        discovered = probe_endpoint_models(
+        probed = probe_endpoint_models(
             clean_base,
             protocol=chosen_proto,
             api_key=literal_key or "",
             api_key_env=key_env,
             timeout=3.0,
+            include_metadata=True,
         )
+        assert isinstance(probed, tuple)
+        discovered, discovered_meta = probed
         if discovered:
             chosen_model = _prompt_choice(
                 t(
@@ -836,13 +881,26 @@ def _run_custom_api_flow(
         )
     except asst_providers.ProviderError as exc:
         return {"ok": False, "error": str(exc)}
+    if discovered_meta:
+        asst_providers.merge_models_json_metadata(discovered_meta, overwrite=False)
+    if context_window is not None:
+        asst_providers.merge_models_json_metadata(
+            {chosen_model: {"context_window": context_window}},
+            overwrite=True,
+        )
     hot = _hot_switch_hub(
         prof["name"],
         model=chosen_model,
         effort=chosen_effort or None,
         engine=chosen_engine or None,
     )
-    return {"ok": True, "profile": prof, "hub": hot}
+    result: dict[str, Any] = {"ok": True, "profile": prof, "hub": hot}
+    meta_info = asst_providers.inspect_model_metadata(chosen_model, profile=prof)
+    if meta_info.get("missing_context_window"):
+        notice = asst_providers.format_missing_window_notice(chosen_model, surface="model", lang=lang)
+        output_fn(notice)
+        result["warnings"] = [notice]
+    return result
 
 
 def is_headless_linux(
@@ -1167,6 +1225,7 @@ def run_model_picker(
     effort: str = "",
     engine: str = "",
     profile_name: str = "",
+    context_window: int | str | None = None,
     refresh: bool = False,
     list_only: bool = False,
     no_browser: bool | None = None,
@@ -1193,14 +1252,28 @@ def run_model_picker(
             "profiles": store.list_profiles(),
         }
 
+    parsed_ctx_window: int | None = None
+    if context_window is not None and not (isinstance(context_window, str) and not context_window.strip()):
+        parsed_ctx_window = asst_providers.parse_context_window(context_window)
+        if parsed_ctx_window is None:
+            return {
+                "ok": False,
+                "error": t(
+                    "`--context-window` 必须是正整数（如 131072）。",
+                    "`--context-window` must be a positive integer (e.g. 131072).",
+                ),
+            }
+
     # Non-interactive direct selection when flags are passed.
-    if provider or model or protocol or api_base or api_key_env:
+    if provider or model or protocol or api_base or api_key_env or parsed_ctx_window is not None:
         raw_p = provider.strip()
+        active_prof: dict[str, Any] | None = None
         if not raw_p:
             summary = store.readonly_summary()
             active = str(summary.get("active") or "")
             for p in summary.get("profiles") or []:
                 if p.get("name") == active:
+                    active_prof = p
                     raw_p = str(p.get("backend") or p.get("preset") or p.get("name") or "")
                     break
         if not raw_p and (api_base.strip() or protocol.strip()):
@@ -1219,7 +1292,21 @@ def run_model_picker(
             return {"ok": False, "error": t(f"未知的服务商 {raw_p!r}。", f"Unknown provider {raw_p!r}.")}
 
         if use_preset == "custom":
-            clean_proto = protocol.strip().lower() or runtime_providers.CHAT
+            inherit_active_custom = (
+                parsed_ctx_window is not None
+                and isinstance(active_prof, dict)
+                and str(active_prof.get("preset") or "").strip().lower() == "custom"
+                and not provider.strip()
+                and not api_base.strip()
+                and not protocol.strip()
+                and not api_key_env.strip()
+            )
+            clean_proto = (
+                protocol.strip().lower()
+                or (str(active_prof.get("protocol") or "").strip().lower()
+                    if inherit_active_custom and active_prof else "")
+                or runtime_providers.CHAT
+            )
             if clean_proto not in _CUSTOM_PROTOCOLS:
                 choices = ", ".join(_CUSTOM_PROTOCOLS)
                 return {
@@ -1229,7 +1316,10 @@ def run_model_picker(
                         f"Unsupported protocol {clean_proto!r}; expected one of: {choices}.",
                     ),
                 }
-            clean_base = _validate_base_url(api_base)
+            raw_custom_base = api_base or (
+                str(active_prof.get("api_base") or "") if inherit_active_custom and active_prof else ""
+            )
+            clean_base = _validate_base_url(raw_custom_base)
             if not clean_base:
                 return {
                     "ok": False,
@@ -1238,7 +1328,9 @@ def run_model_picker(
                         "Custom provider requires a valid --api-base (http:// or https:// URL).",
                     ),
                 }
-            chosen_model = model.strip()
+            chosen_model = model.strip() or (
+                str(active_prof.get("model") or "").strip() if inherit_active_custom and active_prof else ""
+            )
             if not chosen_model:
                 return {
                     "ok": False,
@@ -1250,6 +1342,8 @@ def run_model_picker(
             clean_key_env = api_key_env.strip()
             if clean_key_env.lower().startswith("env:"):
                 clean_key_env = clean_key_env[4:].strip()
+            if not clean_key_env and inherit_active_custom and active_prof:
+                clean_key_env = str(active_prof.get("api_key_env") or "").strip()
             if clean_key_env and not _ENV_VAR_RE.fullmatch(clean_key_env):
                 return {
                     "ok": False,
@@ -1258,10 +1352,17 @@ def run_model_picker(
                         "Invalid env var name; use format like MY_API_KEY.",
                     ),
                 }
-            eff_auth = "api_key" if clean_key_env else "none"
+            if inherit_active_custom and active_prof and active_prof.get("has_api_key") and not api_key_env.strip():
+                eff_auth = str(active_prof.get("auth") or "api_key")
+                pass_key_env = ""
+            else:
+                eff_auth = "api_key" if clean_key_env else "none"
+                pass_key_env = clean_key_env
             chosen_effort = effort.strip().lower()
             chosen_engine = engine.strip().lower()
-            pname = profile_name.strip() or "custom"
+            pname = profile_name.strip() or (
+                str(active_prof.get("name") or "") if inherit_active_custom and active_prof else ""
+            ) or "custom"
             try:
                 prof = store.add_profile(
                     pname,
@@ -1269,7 +1370,7 @@ def run_model_picker(
                     protocol=clean_proto,
                     api_base=clean_base,
                     model=chosen_model,
-                    api_key_env=clean_key_env,
+                    api_key_env=pass_key_env,
                     auth=eff_auth,
                     effort=chosen_effort,
                     engine=chosen_engine,
@@ -1277,13 +1378,24 @@ def run_model_picker(
                 )
             except asst_providers.ProviderError as exc:
                 return {"ok": False, "error": str(exc)}
+            if parsed_ctx_window is not None:
+                asst_providers.merge_models_json_metadata(
+                    {chosen_model: {"context_window": parsed_ctx_window}},
+                    overwrite=True,
+                )
             hot = _hot_switch_hub(
                 prof["name"],
                 model=chosen_model,
                 effort=chosen_effort or None,
                 engine=chosen_engine or None,
             )
-            return {"ok": True, "profile": prof, "hub": hot}
+            result: dict[str, Any] = {"ok": True, "profile": prof, "hub": hot}
+            meta_info = asst_providers.inspect_model_metadata(prof.get("model") or chosen_model, profile=prof)
+            if meta_info.get("missing_context_window"):
+                result["warnings"] = [
+                    asst_providers.format_missing_window_notice(str(meta_info["model"]), surface="model", lang=lang)
+                ]
+            return result
 
         preset = asst_providers.PROVIDER_PRESETS[use_preset]
         clean_base = ""
@@ -1308,12 +1420,20 @@ def run_model_picker(
                     "Invalid env var name; use format like MY_API_KEY.",
                 ),
             }
-        chosen_model = model.strip() or str(preset.get("default_model") or "")
+        chosen_model = (
+            model.strip()
+            or (str(active_prof.get("model") or "").strip() if isinstance(active_prof, dict) else "")
+            or str(preset.get("default_model") or "")
+        )
         chosen_effort = effort.strip().lower()
         chosen_engine = engine.strip().lower()
         if use_preset == "agy-sub" and not chosen_engine:
             chosen_engine = "parked-mcp"
-        pname = profile_name.strip() or _default_profile_name(use_preset)
+        pname = profile_name.strip() or (
+            str(active_prof.get("name") or "") if (
+                parsed_ctx_window is not None and not provider.strip() and isinstance(active_prof, dict)
+            ) else ""
+        ) or _default_profile_name(use_preset)
         try:
             prof = store.add_profile(
                 pname,
@@ -1328,13 +1448,24 @@ def run_model_picker(
             )
         except asst_providers.ProviderError as exc:
             return {"ok": False, "error": str(exc)}
+        if parsed_ctx_window is not None and prof.get("model"):
+            asst_providers.merge_models_json_metadata(
+                {str(prof["model"]): {"context_window": parsed_ctx_window}},
+                overwrite=True,
+            )
         hot = _hot_switch_hub(
             prof["name"],
             model=chosen_model,
             effort=chosen_effort or None,
             engine=chosen_engine or None,
         )
-        return {"ok": True, "profile": prof, "hub": hot}
+        result = {"ok": True, "profile": prof, "hub": hot}
+        meta_info = asst_providers.inspect_model_metadata(str(prof.get("model") or chosen_model), profile=prof)
+        if meta_info.get("missing_context_window"):
+            result["warnings"] = [
+                asst_providers.format_missing_window_notice(str(meta_info["model"]), surface="model", lang=lang)
+            ]
+        return result
 
     # Interactive picker flow.
     status_data = get_auth_status(home_root=home_root)
@@ -1536,7 +1667,13 @@ def run_model_picker(
         effort=chosen_effort or None,
         engine=chosen_engine or None,
     )
-    return {"ok": True, "profile": prof, "hub": hot}
+    result = {"ok": True, "profile": prof, "hub": hot}
+    meta_info = asst_providers.inspect_model_metadata(str(prof.get("model") or chosen_model), profile=prof)
+    if meta_info.get("missing_context_window"):
+        notice = asst_providers.format_missing_window_notice(str(meta_info["model"]), surface="model", lang=lang)
+        out_fn(notice)
+        result["warnings"] = [notice]
+    return result
 
 
 def _format_pairing_hint(

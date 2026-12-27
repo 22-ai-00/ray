@@ -182,6 +182,25 @@ def load_rsi_mode(home_root: Path | None = None) -> str:
     return cfg_mode if cfg_mode in VALID_MODES else "auto"
 
 
+DEFAULT_RSI_MAX_TURNS = 20
+
+
+def load_rsi_max_turns(home_root: Path | None = None) -> int:
+    """Resolve default RSI max_turns from FREEHAND_RSI_MAX_TURNS, assistant.json['rsi']['max_turns'], or 20."""
+    env_raw = os.environ.get("FREEHAND_RSI_MAX_TURNS", "").strip()
+    if env_raw and re.fullmatch(r"[+-]?\d+", env_raw):
+        val = int(env_raw)
+        if val >= 1:
+            return val
+    root = Path(home_root).expanduser() if home_root is not None else assistant_home._resolve_home_path()
+    data = assistant_home._read_json(root / "assistant.json")
+    raw = data.get("rsi") if isinstance(data.get("rsi"), dict) else {}
+    cfg_val = raw.get("max_turns")
+    if type(cfg_val) is int and cfg_val >= 1:
+        return cfg_val
+    return DEFAULT_RSI_MAX_TURNS
+
+
 def resolve_repo_path(repo_path: str | Path | None = None) -> Path:
     """Resolve the target git repository root from argument, FREEHAND_RSI_REPO, cwd, or package root."""
     candidates: list[Path] = []
@@ -661,6 +680,10 @@ class RsiManager:
     def mode(self) -> str:
         return load_rsi_mode(self.db_path.parent)
 
+    @property
+    def default_max_turns(self) -> int:
+        return load_rsi_max_turns(self.db_path.parent)
+
     def _connect(self) -> sqlite3.Connection:
         path = self.db_path
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -759,6 +782,12 @@ class RsiManager:
         eff_mode = str(mode or self.mode).strip().lower()
         if eff_mode not in VALID_MODES:
             raise RsiError(f"Unsupported RSI mode {eff_mode!r}; expected auto or confirm.")
+        clean_max_turns: int | None = None
+        if max_turns is not None:
+            if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:
+                raise RsiError("max_turns must be a positive integer (>= 1).")
+            clean_max_turns = max_turns
+        default_turns = self.default_max_turns
         repo = resolve_repo_path(repo_path)
         base_commit = _git(repo, "rev-parse", "HEAD").stdout.strip()
         metrics_before = _collect_metrics(repo, base_commit)
@@ -778,7 +807,7 @@ class RsiManager:
             rem_turns: int | None = acq["remaining_turns"]
             rem_cost: float | None = acq["remaining_cost_usd"]
         else:
-            rem_turns = max_turns or 20
+            rem_turns = clean_max_turns if clean_max_turns is not None else default_turns
             rem_cost = max_cost_usd or 0.0
 
         exp_id = f"rsi-{uuid.uuid4().hex[:8]}"
@@ -824,9 +853,9 @@ class RsiManager:
             overrides={k: v for k, v in (("model", model), ("provider", provider)) if v} or None,
         )
         req_turns = (
-            max_turns
-            if max_turns is not None
-            else (20 if rem_turns is None else min(20, int(rem_turns)))
+            clean_max_turns
+            if clean_max_turns is not None
+            else (default_turns if rem_turns is None else min(default_turns, int(rem_turns)))
         )
         eff_turns, eff_cost = budget_mod.per_run_limits(
             rem_cost,

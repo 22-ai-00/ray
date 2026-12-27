@@ -647,9 +647,17 @@ ray setup [--from-backup ~/ray-backup.tar.gz] [model|channels|daemon]
   (or `env:VAR_NAME`), persisting both atomically in `0600` `~/.ray-fh/providers.json`.
 - When no provider profile is active yet and `agy-sub` is not ready, the interactive picker automatically
   defaults to the first ready provider (or `custom` if none are ready) while preserving any active profile.
-- Non-interactive `ray model` accepts `--protocol`, `--api-base` (alias `--base-url`), and `--api-key-env`
-  alongside `--provider`, `--model`, and `--profile`. Raw API keys are never echoed, logged, or returned in
-  `--json`.
+- Non-interactive `ray model` accepts `--protocol`, `--api-base` (alias `--base-url`), `--api-key-env`, and
+  `--context-window <tokens>` alongside `--provider`, `--model`, and `--profile`. Raw API keys are never
+  echoed, logged, or returned in `--json`.
+- When probing `/models` for a custom endpoint, Ray extracts valid positive integer window limits
+  (`context_window`, `context_length`, `max_model_len`, `max_context_length`, `input_token_limit`,
+  `max_input_tokens`, `top_provider.context_length`, `limit.context`) and optional output limits into
+  `~/.freehand/models.json` without overwriting existing entries. Explicit `--context-window <tokens>` updates
+  `context_window` for the selected model while preserving other existing fields (such as `pricing`).
+- For non-subscription API/custom models without a registered `context_window`, `ray model` and `ray doctor`
+  (JSON `"warnings"` array; never sets `ok: false` or adds to `"issues"`) emit a concise bilingual non-blocking
+  hint to register `context_window` (and optional `pricing`) in `~/.freehand/models.json`.
 
 Full `ray setup` bootstraps `~/.ray-fh` (or restores `--from-backup` and shows the missing credentials
 checklist), binds a model with optional live connectivity test, configures an optional `0600` channel, enables
@@ -734,6 +742,15 @@ ray memory rollover --keep 4 --force
 ```
 
 In gateway chats, send `/veto`, `/veto --dry-run`, `/rollover`, or `/status`.
+
+Window-aware rolling rollover automatically clamps `rolling.max_tokens` strictly below the model's compaction
+threshold (`context_window - compaction.reserve_tokens - 4096`, or `max(1024, int(context_window * 0.70))`
+for small windows, staying strictly below `context_window`) whenever the active model has a registered
+`context_window`. Canonical lifecycle hooks pass the latest non-stale provider-reported `last_context_tokens`
+as `observed_tokens` so underestimation on CJK or tool-heavy transcripts still rolls promptly. If a canonical
+turn ends with `status="context_full"` while `rolling.enabled` is true, Ray performs a lossless
+`force_overflow=True` rollover to recover the next turn without logging the unanswered error turn as a
+completed episode, creating a Git commit, or arming savoring.
 
 ---
 
@@ -897,6 +914,10 @@ Ray（文鳐）includes a minimalist, stdlib-only Level 3 code-level self-improv
 
 - **Default `auto` mode**: maximum autonomy with zero approval popups (`FREEHAND_RSI_MODE=confirm` or
   `assistant.json["rsi"]["mode"] = "confirm"` opts into manual promotion approval).
+- **Default turn budget (`20`)**: set `assistant.json["rsi"]["max_turns"]` or `FREEHAND_RSI_MAX_TURNS` (positive
+  integer `>= 1`; env overrides config) to adjust default worker/headless turns for both manual and autonomous
+  RSI runs (including gateway `/rsi run`). Explicit `--max-turns` / `max_turns` values must be positive
+  integers `>= 1`.
 - **Hard invariants before promotion**: edits happen in an isolated git worktree on branch `rsi/<exp_id>`,
   cannot touch protected files (`src/freehand/runtime/`, `src/freehand/prompt.md`, `gateway/security.py`,
   `assistant/budget.py`, `assistant/rsi.py`, `assistant/watchdog.py`, `pyproject.toml`, `uv.lock`,

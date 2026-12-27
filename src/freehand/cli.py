@@ -2143,6 +2143,15 @@ def cmd_model(args: argparse.Namespace) -> int:
     from freehand.assistant import auth_wizard
 
     as_json = bool(getattr(args, "json", False))
+    raw_ctx_window = getattr(args, "context_window", None)
+    non_interactive = bool(
+        str(getattr(args, "provider", "") or "").strip()
+        or str(getattr(args, "protocol", "") or "").strip()
+        or str(getattr(args, "api_base", "") or "").strip()
+        or str(getattr(args, "api_key_env", "") or "").strip()
+        or str(getattr(args, "model", "") or "").strip()
+        or (raw_ctx_window is not None and str(raw_ctx_window).strip() != "")
+    )
     res = auth_wizard.run_model_picker(
         provider=str(getattr(args, "provider", "") or ""),
         protocol=str(getattr(args, "protocol", "") or ""),
@@ -2152,6 +2161,7 @@ def cmd_model(args: argparse.Namespace) -> int:
         effort=str(getattr(args, "effort", "") or ""),
         engine=str(getattr(args, "engine", "") or ""),
         profile_name=str(getattr(args, "profile", "") or ""),
+        context_window=raw_ctx_window,
         refresh=bool(getattr(args, "refresh", False)),
         list_only=bool(getattr(args, "list", False)),
     )
@@ -2170,6 +2180,9 @@ def cmd_model(args: argparse.Namespace) -> int:
         hot = res.get("hub") or {}
         hot_tag = " [hot-switched live session]" if hot.get("hot_switched") else ""
         print(f"Active model profile: {prof.get('name')} -> {prof.get('model')}{tail}{hot_tag}")
+        if non_interactive:
+            for warn in res.get("warnings") or []:
+                print(warn)
     else:
         print(str(res.get("error") or "Model selection cancelled."), file=sys.stderr)
     return 0 if res.get("ok") else 1
@@ -3130,6 +3143,35 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     auth_summary = f"active={active_profile or 'none'}, ready={','.join(ready_auth) or 'none'}"
     row(True if (active_profile or ready_auth) else None, "auth", auth_summary, affects_env=False)
 
+    # 6b. Non-blocking model context_window metadata check (never flips doctor.ok or adds to issues).
+    warnings: list[str] = []
+    from freehand.assistant import providers as asst_providers
+    prov_summary = asst_providers.readonly_summary(home_root=home_root)
+    active_prof = next(
+        (p for p in (prov_summary.get("profiles") or []) if p.get("name") == active_profile),
+        None,
+    )
+    if isinstance(active_prof, dict):
+        meta_info = asst_providers.inspect_model_metadata(
+            str(active_prof.get("model") or ""),
+            profile=active_prof,
+        )
+    elif cfg.get("model"):
+        meta_info = asst_providers.inspect_model_metadata(
+            str(cfg.get("model") or ""),
+            config=cfg,
+        )
+    else:
+        meta_info = {"missing_context_window": False}
+    if meta_info.get("missing_context_window"):
+        notice = asst_providers.format_missing_window_notice(
+            str(meta_info["model"]),
+            surface="doctor",
+            home_root=home_root,
+        )
+        warnings.append(notice)
+        row(None, "model_window", notice, affects_env=False)
+
     # 7. Assistant home doctor
     home_doc = portable.doctor_home(home_root=home_root)
     if home_doc.get("ok"):
@@ -3267,6 +3309,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "daemon": safe_daemon,
         "gateway": gw_summary,
         "issues": issues,
+        "warnings": warnings,
         "hints": dedup_hints,
     }
     if as_json:
@@ -4572,6 +4615,14 @@ def main(argv: list[str] | None = None) -> int:
                    help=t("引用存放 API Key 的环境变量名（如 MY_API_KEY）",
                           "environment variable name holding the API key (e.g. MY_API_KEY)"))
     p.add_argument("--model", default="")
+    p.add_argument(
+        "--context-window",
+        default=None,
+        help=t(
+            "登记所选模型的上下文窗口 token 数（合并写入 ~/.freehand/models.json）",
+            "register context window token count for the selected model in ~/.freehand/models.json",
+        ),
+    )
     p.add_argument("--effort", default="")
     p.add_argument("--engine", default="", choices=["", "parked-mcp", "replay"])
     p.add_argument("--profile", default="")

@@ -10,6 +10,7 @@ import weakref
 from pathlib import Path
 from typing import Any
 
+from freehand import session
 from freehand.assistant import budget as budget_mod
 from freehand.assistant import home as assistant_home
 from freehand.assistant import recall, rolling
@@ -245,6 +246,43 @@ def prepare_turn_recall(controller: Any, text: str, *, source: str = "") -> str:
         return ""
 
 
+def _resolve_controller_context_window(controller: Any) -> int | None:
+    """Resolve the active session's context window from cfg or models.json (read-only)."""
+    agent = getattr(controller, "agent", None)
+    cfg = getattr(agent, "cfg", None)
+    if not isinstance(cfg, dict):
+        return None
+    direct = cfg.get("context_window")
+    if type(direct) is int and direct > 0:
+        return direct
+    model = str(cfg.get("model") or "").strip()
+    if not model:
+        return None
+    try:
+        resolved = session.context_window(model)
+    except Exception:  # noqa: BLE001
+        return None
+    return resolved if type(resolved) is int and resolved > 0 else None
+
+
+def _observed_context_tokens(controller: Any) -> int | None:
+    """Return the latest non-stale provider-reported input context token count for *controller*."""
+    agent = getattr(controller, "agent", None)
+    if agent is None:
+        return None
+    meta = getattr(agent, "meta", None)
+    edit_pending = bool(getattr(agent, "edited_pending", False)) or bool(
+        isinstance(meta, dict) and meta.get("transcript_edit_pending")
+    )
+    if edit_pending:
+        est = getattr(agent, "context_est", None)
+        return est if type(est) is int and est > 0 else None
+    if not isinstance(meta, dict):
+        return None
+    last = meta.get("last_context_tokens")
+    return last if type(last) is int and last > 0 else None
+
+
 def before_turn(controller: Any, *, now_ts: float | None = None) -> dict[str, Any] | None:
     """Cancel pending savoring timer and trigger cross-day/threshold rolling epoch (non-fatal)."""
     if not assistant_home.is_canonical_session(controller.dir):
@@ -254,17 +292,14 @@ def before_turn(controller: Any, *, now_ts: float | None = None) -> dict[str, An
     if getattr(controller, "fresh", False) or not getattr(controller.agent, "items", None):
         return None
     try:
-        ep_state = rolling.load_epoch_state(controller.dir)
-        due, reason = rolling.should_rollover(controller.agent.items, ep_state, now_ts=now_ts)
-        if not due:
-            return None
-        return rolling.rollover_controller(
+        roll_res = rolling.maybe_rollover(
             controller,
-            force=False,
-            reason=reason,
             now_ts=now_ts,
+            context_window=_resolve_controller_context_window(controller),
+            observed_tokens=_observed_context_tokens(controller),
             allow_busy=True,
         )
+        return roll_res if roll_res.get("rolled") else None
     except Exception:  # noqa: BLE001  (memory/epoch bookkeeping must never abort a user turn)
         return None
 
@@ -282,6 +317,21 @@ def after_turn(
     is_gateway = source.startswith("gateway:") or assistant_home.is_gateway_session(controller.dir)
     if not (is_canonical or is_gateway):
         return {}
+    if status == "context_full":
+        if not is_canonical:
+            return {}
+        try:
+            roll_res = rolling.maybe_rollover(
+                controller,
+                now_ts=now_ts,
+                context_window=_resolve_controller_context_window(controller),
+                observed_tokens=_observed_context_tokens(controller),
+                force_overflow=True,
+                allow_busy=True,
+            )
+            return {"rollover": roll_res} if roll_res.get("rolled") else {}
+        except Exception:  # noqa: BLE001
+            return {}
     if status not in ("replied", "done"):
         return {}
 
@@ -317,36 +367,14 @@ def after_turn(
             pass
 
         try:
-            ep_state = rolling.load_epoch_state(controller.dir)
-            due, reason = rolling.should_rollover(controller.agent.items, ep_state, now_ts=now_ts)
-            if due:
-                if hasattr(controller, "emit") and hasattr(controller, "lock") and hasattr(controller, "mine"):
-                    roll_res = rolling.rollover_controller(
-                        controller,
-                        force=False,
-                        reason=reason,
-                        now_ts=now_ts,
-                        allow_busy=True,
-                    )
-                else:
-                    roll_res = rolling.rollover_session(
-                        controller.dir,
-                        force=False,
-                        reason=reason,
-                        now_ts=now_ts,
-                    )
-                    if roll_res.get("rolled"):
-                        new_items = roll_res.pop("items")
-                        controller.agent.items = new_items
-                        controller.agent.transcript_sha = roll_res["transcript_sha"]
-                        controller.agent.saved_len = len(new_items)
-                        controller.agent.saved_bytes = roll_res["transcript_bytes"]
-                        controller.agent.edited_pending = True
-                        controller.agent.meta["transcript_sha"] = roll_res["transcript_sha"]
-                        controller.agent.meta["transcript_edit_pending"] = True
-                        controller.agent.request_ends = []
-                        controller.agent.context_est = None
-                        controller.fresh = False
+            roll_res = rolling.maybe_rollover(
+                controller,
+                now_ts=now_ts,
+                context_window=_resolve_controller_context_window(controller),
+                observed_tokens=_observed_context_tokens(controller),
+                allow_busy=True,
+            )
+            if roll_res.get("rolled"):
                 result["rollover"] = roll_res
         except Exception:  # noqa: BLE001
             pass

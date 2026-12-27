@@ -211,6 +211,175 @@ PROVIDER_ALIASES: dict[str, str] = {
 
 VALID_EFFORTS: tuple[str, ...] = ("", "none", "low", "medium", "high", "xhigh", "max")
 VALID_ENGINES: tuple[str, ...] = ("", "parked-mcp", "replay")
+SUBSCRIPTION_PRESETS: frozenset[str] = frozenset({
+    "agy-sub",
+    "codex-sub",
+    "claude-sub",
+    "grok-sub",
+    "cursor-sub",
+    "dsh-sub",
+    "copilot-acp",
+})
+_MAX_CONTEXT_WINDOW_TOKENS = 100_000_000
+
+
+def is_subscription_profile(profile: dict[str, Any] | None) -> bool:
+    """Return True when *profile* routes through a local subscription CLI bridge."""
+    if not isinstance(profile, dict):
+        return False
+    if str(profile.get("auth") or "").strip().lower() == "subscription_bridge":
+        return True
+    for key in ("backend", "preset", "name"):
+        if str(profile.get(key) or "").strip().lower() in SUBSCRIPTION_PRESETS:
+            return True
+    model = str(profile.get("model") or "").strip().lower()
+    if "/" in model and model.partition("/")[0] in SUBSCRIPTION_PRESETS:
+        return True
+    return False
+
+
+def parse_context_window(raw: Any) -> int | None:
+    """Parse a strictly positive context window token count (rejects bool, floats, and <= 0)."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if type(raw) is int:
+        return raw if 1 <= raw <= _MAX_CONTEXT_WINDOW_TOKENS else None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned or not re.fullmatch(r"\d+", cleaned):
+            return None
+        val = int(cleaned)
+        return val if 1 <= val <= _MAX_CONTEXT_WINDOW_TOKENS else None
+    return None
+
+
+def merge_models_json_metadata(
+    entries: dict[str, dict[str, Any]],
+    *,
+    overwrite: bool = False,
+) -> list[str]:
+    """Merge discovered or explicit model limits into ~/.freehand/models.json safely."""
+    if not entries:
+        return []
+    from freehand import session
+
+    updated: list[str] = []
+    with session._settings_lock():
+        cache = session.models_cache()
+        raw_models = cache.get("models")
+        known: dict[str, Any] = dict(raw_models) if isinstance(raw_models, dict) else {}
+        changed = False
+        for model_id, meta in entries.items():
+            mid = str(model_id or "").strip()
+            if not mid or not isinstance(meta, dict):
+                continue
+            clean_meta: dict[str, int] = {}
+            for key in ("context_window", "max_output_tokens"):
+                parsed = parse_context_window(meta.get(key))
+                if parsed is not None:
+                    clean_meta[key] = parsed
+            if not clean_meta:
+                continue
+            prev_raw = known.get(mid)
+            prev = dict(prev_raw) if isinstance(prev_raw, dict) else {}
+            entry_changed = False
+            for key, val in clean_meta.items():
+                existing = prev.get(key)
+                has_valid_existing = type(existing) is int and 1 <= existing <= _MAX_CONTEXT_WINDOW_TOKENS
+                if overwrite or not has_valid_existing:
+                    if existing != val:
+                        prev[key] = val
+                        entry_changed = True
+            if entry_changed:
+                known[mid] = prev
+                updated.append(mid)
+                changed = True
+        if changed:
+            payload = dict(cache)
+            payload.setdefault("fetched", time.time())
+            payload["models"] = known
+            session._atomic_write_json(runtime_auth.home() / "models.json", payload)
+    return updated
+
+
+def inspect_model_metadata(
+    model: str,
+    *,
+    profile: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Inspect whether a non-subscription API model has a known context_window and pricing."""
+    clean_model = str(model or "").strip()
+    proto = str((profile or {}).get("protocol") or (config or {}).get("provider") or "").strip().lower()
+    if (
+        not clean_model
+        or clean_model.lower() == "auto"
+        or is_subscription_profile(profile)
+        or proto == runtime_providers.COPILOT
+    ):
+        return {
+            "checked": False,
+            "model": clean_model,
+            "context_window": None,
+            "has_pricing": False,
+            "missing_context_window": False,
+        }
+    from freehand import session
+    from freehand.assistant import budget as budget_mod
+
+    ctx_win: int | None = None
+    if isinstance(config, dict):
+        ctx_win = parse_context_window(config.get("context_window"))
+    if ctx_win is None:
+        try:
+            ctx_win = parse_context_window(session.context_window(clean_model))
+        except Exception:  # noqa: BLE001
+            ctx_win = None
+    probe_cfg: dict[str, Any] = {"model": clean_model}
+    if isinstance(config, dict) and config.get("pricing_per_token"):
+        probe_cfg["pricing_per_token"] = config["pricing_per_token"]
+    has_pricing = budget_mod.model_has_known_pricing(probe_cfg)
+    return {
+        "checked": True,
+        "model": clean_model,
+        "context_window": ctx_win,
+        "has_pricing": has_pricing,
+        "missing_context_window": ctx_win is None,
+    }
+
+
+def format_missing_window_notice(
+    model: str,
+    *,
+    surface: str = "model",
+    lang: str | None = None,
+    home_root: Path | None = None,
+) -> str:
+    """Format a concise bilingual non-blocking notice when a model lacks context_window metadata."""
+    from freehand.assistant import i18n
+
+    eff = lang if lang in i18n.SUPPORTED_LANGUAGES else i18n.resolve_language(home_root)
+    models_path = runtime_auth.home() / "models.json"
+    if surface == "doctor":
+        return i18n.tr(
+            f"模型 `{model}` 未登记 context_window，无法针对模型真实窗口自适应换页/主动压缩；"
+            f"可运行 `ray model --context-window <tokens>` 或在 `{models_path}` 登记 "
+            "`context_window`（及可选 `pricing`）。",
+            f"Model `{model}` has no registered context_window; window-aware rolling rollover "
+            f"and proactive compaction cannot adapt to its real window. Run "
+            f"`ray model --context-window <tokens>` or register `context_window` "
+            f"(and optional `pricing`) in `{models_path}`.",
+            lang=eff,
+        )
+    return i18n.tr(
+        f"提示：模型 `{model}` 未登记 context_window，无法按真实窗口自适应换页/压缩；"
+        f"可运行 `ray model --context-window <tokens>` 或在 `{models_path}` 登记 "
+        "`context_window`（及可选 `pricing` 字段用于预算统计）。",
+        f"Note: model `{model}` has no registered context_window for window-aware rolling/compaction; "
+        f"run `ray model --context-window <tokens>` or register `context_window` "
+        f"(and optional `pricing` for budget tracking) in `{models_path}`.",
+        lang=eff,
+    )
 
 
 def resolve_provider_alias(name: str, *, prefer_subscription: bool = True) -> str:

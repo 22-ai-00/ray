@@ -23,6 +23,29 @@ from freehand.assistant import home as assistant_home
 from freehand.runtime import osutil, providers
 
 HANDOFF_TAG = "<rolling-epoch-handoff"
+DEFAULT_COMPACTION_RESERVE_TOKENS = 16_384
+DEFAULT_ROLLING_SAFETY_MARGIN_TOKENS = 4_096
+
+
+def _positive_int(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def _nonneg_int(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _configured_compaction_reserve_tokens() -> int:
+    try:
+        settings = session.load_settings()
+    except Exception:  # noqa: BLE001
+        return DEFAULT_COMPACTION_RESERVE_TOKENS
+    comp = settings.get("compaction") if isinstance(settings, dict) else None
+    if isinstance(comp, dict):
+        reserve = _nonneg_int(comp.get("reserve_tokens"))
+        if reserve is not None:
+            return reserve
+    return DEFAULT_COMPACTION_RESERVE_TOKENS
 
 
 @dataclasses.dataclass(frozen=True)
@@ -32,6 +55,32 @@ class RollingConfig:
     keep_turns: int = 4
     idle_hours: float = 4.0
     cross_day_min_turns: int = 4
+
+
+def effective_max_tokens(
+    cfg: RollingConfig,
+    *,
+    context_window: int | None = None,
+    reserve_tokens: int | None = None,
+    safety_margin_tokens: int = DEFAULT_ROLLING_SAFETY_MARGIN_TOKENS,
+) -> int:
+    """Return the rolling rollover token ceiling clamped strictly below compaction's threshold."""
+    win = _positive_int(context_window)
+    if win is None:
+        return cfg.max_tokens
+    res = _nonneg_int(reserve_tokens)
+    if res is None:
+        res = _configured_compaction_reserve_tokens()
+    margin = _nonneg_int(safety_margin_tokens)
+    if margin is None:
+        margin = DEFAULT_ROLLING_SAFETY_MARGIN_TOKENS
+    if win > res + margin + 4_096:
+        ceiling = win - res - margin
+    elif win > 1_024:
+        ceiling = min(win - 1, max(1_024, int(win * 0.70)))
+    else:
+        ceiling = max(1, min(win - 1, int(win * 0.70)))
+    return max(1, min(cfg.max_tokens, ceiling))
 
 
 def _parse_bool(raw: Any, default: bool) -> bool:
@@ -337,6 +386,9 @@ def should_rollover(
     *,
     now_ts: float | None = None,
     config: RollingConfig | None = None,
+    context_window: int | None = None,
+    observed_tokens: int | None = None,
+    force_overflow: bool = False,
 ) -> tuple[bool, str]:
     """Evaluate whether the canonical stream should roll to the next epoch."""
     cfg = config or load_rolling_config()
@@ -345,7 +397,13 @@ def should_rollover(
     turns, has_open = split_turns(items)
     if not turns or has_open:
         return False, ""
-    if episodes.estimate_tokens(items) >= cfg.max_tokens:
+    if force_overflow:
+        return True, "overflow"
+    limit = effective_max_tokens(cfg, context_window=context_window)
+    est_tokens = episodes.estimate_tokens(items)
+    obs = _positive_int(observed_tokens)
+    current_tokens = max(est_tokens, obs) if obs is not None else est_tokens
+    if current_tokens >= limit:
         return True, "threshold"
     last_ts = epoch_state.get("last_turn_ts")
     if isinstance(last_ts, (int, float)) and last_ts > 0:
@@ -396,11 +454,16 @@ def rollover_session(
     store: episodes.EpisodeStore | None = None,
     home: assistant_home.AssistantHome | None = None,
     acquire_lock: bool = True,
+    context_window: int | None = None,
+    observed_tokens: int | None = None,
+    force_overflow: bool = False,
 ) -> dict[str, Any]:
     """Atomically archive the current epoch before truncating transcript.json to a safe boundary."""
     ts = time.time() if now_ts is None else float(now_ts)
     asst_home = home or assistant_home.AssistantHome()
     cfg = config or load_rolling_config(asst_home.root)
+    limit = effective_max_tokens(cfg, context_window=context_window)
+    clamped = limit < cfg.max_tokens
     ep_store = store or episodes.EpisodeStore(asst_home.episodes_db_path)
 
     lock_ctx = session.locked(session_dir) if acquire_lock else contextlib.nullcontext()
@@ -411,18 +474,44 @@ def rollover_session(
         carried = int(ep_state.get("carried_turns") or 0)
 
         if not force:
-            due, auto_reason = should_rollover(items, ep_state, now_ts=ts, config=cfg)
+            due, auto_reason = should_rollover(
+                items,
+                ep_state,
+                now_ts=ts,
+                config=cfg,
+                context_window=context_window,
+                observed_tokens=observed_tokens,
+                force_overflow=force_overflow,
+            )
             if not due:
-                return {"rolled": False, "reason": "not_due", "epoch_id": epoch_id}
+                return {
+                    "rolled": False,
+                    "reason": "not_due",
+                    "epoch_id": epoch_id,
+                    "effective_max_tokens": limit,
+                    "clamped": clamped,
+                }
             effective_reason = reason or auto_reason
         else:
             effective_reason = reason or "manual"
 
         turns, has_open = split_turns(items)
         if not turns:
-            return {"rolled": False, "reason": "no_turns", "epoch_id": epoch_id}
+            return {
+                "rolled": False,
+                "reason": "no_turns",
+                "epoch_id": epoch_id,
+                "effective_max_tokens": limit,
+                "clamped": clamped,
+            }
         if has_open:
-            return {"rolled": False, "reason": "open_tool_calls", "epoch_id": epoch_id}
+            return {
+                "rolled": False,
+                "reason": "open_tool_calls",
+                "epoch_id": epoch_id,
+                "effective_max_tokens": limit,
+                "clamped": clamped,
+            }
         full_problems = validate_tool_pairs(items)
         if full_problems:
             return {
@@ -430,18 +519,32 @@ def rollover_session(
                 "reason": "invalid_tool_pairs",
                 "error": "; ".join(full_problems[:5]),
                 "epoch_id": epoch_id,
+                "effective_max_tokens": limit,
+                "clamped": clamped,
             }
 
+        est_tokens = episodes.estimate_tokens(items)
+        obs = _positive_int(observed_tokens)
+        token_scale = (float(obs) / float(est_tokens)) if (obs is not None and est_tokens > 0 and obs > est_tokens) \
+            else 1.0
         total = len(turns)
         if keep_turns is not None:
             requested = max(0, int(keep_turns))
             effective_keep = 0 if requested == 0 else min(requested, total - 1)
-        elif effective_reason == "threshold":
-            # Shrink kept tail gradually until kept items fit under max_tokens instead of wiping immediately.
+        elif effective_reason == "overflow":
+            target_tail = max(1, limit // 2)
             effective_keep = min(cfg.keep_turns, max(0, total - 1))
             while effective_keep > 0:
                 tail_start = turns[total - effective_keep][0]
-                if episodes.estimate_tokens(items[tail_start:]) < cfg.max_tokens:
+                if int(episodes.estimate_tokens(items[tail_start:]) * token_scale) < target_tail:
+                    break
+                effective_keep -= 1
+        elif effective_reason == "threshold":
+            # Shrink kept tail gradually until kept items fit under the effective limit instead of wiping immediately.
+            effective_keep = min(cfg.keep_turns, max(0, total - 1))
+            while effective_keep > 0:
+                tail_start = turns[total - effective_keep][0]
+                if int(episodes.estimate_tokens(items[tail_start:]) * token_scale) < limit:
                     break
                 effective_keep -= 1
         elif total > cfg.keep_turns:
@@ -453,7 +556,13 @@ def rollover_session(
 
         split_idx = total - effective_keep
         if split_idx <= 0:
-            return {"rolled": False, "reason": "nothing_to_roll", "epoch_id": epoch_id}
+            return {
+                "rolled": False,
+                "reason": "nothing_to_roll",
+                "epoch_id": epoch_id,
+                "effective_max_tokens": limit,
+                "clamped": clamped,
+            }
 
         rolled_turns = turns[:split_idx]
         kept_turns = turns[split_idx:]
@@ -469,6 +578,8 @@ def rollover_session(
                 "reason": "unsafe_boundary",
                 "error": "; ".join((rolled_problems + kept_problems)[:5]),
                 "epoch_id": epoch_id,
+                "effective_max_tokens": limit,
+                "clamped": clamped,
             }
         rolled_call_ids = {cid for it in rolled_items for cid in calls_and_results(it)[0]}
         kept_result_ids = {rid for it in kept_items for rid in calls_and_results(it)[1]}
@@ -478,9 +589,12 @@ def rollover_session(
                 "reason": "unsafe_boundary",
                 "error": "tool call/result pair crosses rollover boundary",
                 "epoch_id": epoch_id,
+                "effective_max_tokens": limit,
+                "clamped": clamped,
             }
 
         # Step 1: Losslessly archive every unarchived turn of the current epoch into episodes.sqlite BEFORE truncation.
+        is_overflow_roll = bool(force_overflow or effective_reason == "overflow")
         archived_ids: list[int] = []
         last_ts = ep_state.get("last_turn_ts")
         range_end = float(last_ts) if isinstance(last_ts, (int, float)) else ts
@@ -499,10 +613,15 @@ def rollover_session(
         next_idx = int(ep_state.get("next_turn_index") or max(1, total - carried + 1))
         if not has_recorded_map:
             next_idx = 1
+        skipped_overflow_pos: int | None = None
         for pos in range(total):
             start, end = turns[pos]
             turn_items = items[start:end]
             fields = episodes.extract_turn_fields(turn_items)
+            if is_overflow_roll and pos == total - 1 and not fields["assistant_text"]:
+                # Preserve unanswered context_full turn in snapshot JSON without logging it as a completed episode.
+                skipped_overflow_pos = pos
+                continue
             fp = _turn_fingerprint(fields)
             if recorded.get(str(pos)) == fp:
                 continue
@@ -588,6 +707,9 @@ def rollover_session(
         meta = assistant_home._read_json(meta_path)
         meta["transcript_sha"] = new_sha
         meta["transcript_edit_pending"] = True
+        # Reset stale pre-rollover token measurements so the next before_turn check does not double-roll.
+        meta["last_context_tokens"] = 0
+        meta.pop("compaction_usage", None)
         session._atomic_write_json(meta_path, meta)
 
         journal_path = session_dir / "log" / "journal.jsonl"
@@ -609,6 +731,7 @@ def rollover_session(
         kept_recorded = {
             str(i): _turn_fingerprint(episodes.extract_turn_fields(items[s:e]))
             for i, (s, e) in enumerate(kept_turns)
+            if (split_idx + i) != skipped_overflow_pos
         }
         new_state = {
             "epoch_id": next_epoch,
@@ -639,8 +762,10 @@ def rollover_session(
             "transcript_sha": new_sha,
             "transcript_bytes": len(new_raw),
             "items": new_items,
-            "tokens_before": episodes.estimate_tokens(items),
+            "tokens_before": est_tokens,
             "tokens_after": episodes.estimate_tokens(new_items),
+            "effective_max_tokens": limit,
+            "clamped": clamped,
         }
 
 
@@ -653,6 +778,9 @@ def rollover_controller(
     now_ts: float | None = None,
     config: RollingConfig | None = None,
     allow_busy: bool = False,
+    context_window: int | None = None,
+    observed_tokens: int | None = None,
+    force_overflow: bool = False,
 ) -> dict[str, Any]:
     """Run rollover_session on a Hub Controller and synchronize its in-memory Agent state."""
     if not allow_busy and getattr(controller, "busy", False):
@@ -672,6 +800,9 @@ def rollover_controller(
             keep_turns=keep_turns,
             now_ts=now_ts,
             config=config,
+            context_window=context_window,
+            observed_tokens=observed_tokens,
+            force_overflow=force_overflow,
         )
         if res.get("rolled"):
             new_items = res.pop("items")
@@ -682,6 +813,8 @@ def rollover_controller(
             controller.agent.edited_pending = True
             controller.agent.meta["transcript_sha"] = res["transcript_sha"]
             controller.agent.meta["transcript_edit_pending"] = True
+            controller.agent.meta["last_context_tokens"] = 0
+            controller.agent.meta.pop("compaction_usage", None)
             controller.agent.request_ends = []
             controller.agent.context_est = None
             controller.fresh = False
@@ -694,3 +827,86 @@ def rollover_controller(
                 "state": controller.state(),
             })
         return res
+
+
+def maybe_rollover(
+    target: Any,
+    *,
+    now_ts: float | None = None,
+    config: RollingConfig | None = None,
+    store: episodes.EpisodeStore | None = None,
+    home: assistant_home.AssistantHome | None = None,
+    context_window: int | None = None,
+    observed_tokens: int | None = None,
+    force_overflow: bool = False,
+    allow_busy: bool = True,
+) -> dict[str, Any]:
+    """Check rolling triggers (window-aware) and roll a Controller or session Path when due."""
+    is_controller = (
+        not isinstance(target, (str, os.PathLike))
+        and hasattr(target, "dir")
+        and hasattr(target, "agent")
+    )
+    session_dir = Path(target.dir) if is_controller else Path(target)
+    asst_home = home or assistant_home.AssistantHome()
+    cfg = config or load_rolling_config(asst_home.root)
+    limit = effective_max_tokens(cfg, context_window=context_window)
+    clamped = limit < cfg.max_tokens
+    items = list(target.agent.items) if is_controller else _read_transcript_items(session_dir)
+    ep_state = load_epoch_state(session_dir)
+    due, reason = should_rollover(
+        items,
+        ep_state,
+        now_ts=now_ts,
+        config=cfg,
+        context_window=context_window,
+        observed_tokens=observed_tokens,
+        force_overflow=force_overflow,
+    )
+    if not due:
+        return {
+            "rolled": False,
+            "reason": "not_due",
+            "epoch_id": int(ep_state.get("epoch_id") or 1),
+            "effective_max_tokens": limit,
+            "clamped": clamped,
+        }
+    if is_controller and hasattr(target, "emit") and hasattr(target, "lock") and hasattr(target, "mine"):
+        return rollover_controller(
+            target,
+            force=False,
+            reason=reason,
+            now_ts=now_ts,
+            config=cfg,
+            allow_busy=allow_busy,
+            context_window=context_window,
+            observed_tokens=observed_tokens,
+            force_overflow=force_overflow,
+        )
+    res = rollover_session(
+        session_dir,
+        force=False,
+        reason=reason,
+        now_ts=now_ts,
+        config=cfg,
+        store=store,
+        home=asst_home,
+        context_window=context_window,
+        observed_tokens=observed_tokens,
+        force_overflow=force_overflow,
+    )
+    if is_controller and res.get("rolled"):
+        new_items = res.pop("items")
+        target.agent.items = new_items
+        target.agent.transcript_sha = res["transcript_sha"]
+        target.agent.saved_len = len(new_items)
+        target.agent.saved_bytes = res["transcript_bytes"]
+        target.agent.edited_pending = True
+        target.agent.meta["transcript_sha"] = res["transcript_sha"]
+        target.agent.meta["transcript_edit_pending"] = True
+        target.agent.meta["last_context_tokens"] = 0
+        target.agent.meta.pop("compaction_usage", None)
+        target.agent.request_ends = []
+        target.agent.context_est = None
+        target.fresh = False
+    return res
