@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -12,18 +13,39 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from freehand.assistant import home as assistant_home
 from freehand.assistant import i18n
 from freehand.assistant import providers as asst_providers
 from freehand.runtime.agent import Agent
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_TRIAGE_TIMEOUT_S = 12.0
+MIN_TRIAGE_TIMEOUT_S = 3.0
+MAX_TRIAGE_TIMEOUT_S = 45.0
+DEFAULT_PROACTIVE_CHECKIN_S = 45.0
+MIN_PROACTIVE_CHECKIN_S = 15.0
+MAX_PROACTIVE_CHECKIN_S = 600.0
+
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _FENCE_JSON_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.DOTALL | re.IGNORECASE)
 _PEER_PREFIX_RE = re.compile(r"^\[Peer bot @mention \|[^\]]*\]\s*", re.IGNORECASE)
-_VALID_ROUTES = frozenset({"steer", "quick_reply", "defer"})
+_YAML_FRONTMATTER_RE = re.compile(r"\A---\s*\n.*?\n---\s*(?:\n|$)", re.DOTALL)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_UNCLOSED_HTML_COMMENT_RE = re.compile(r"<!--.*\Z", re.DOTALL)
+_FENCE_BLOCK_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
+_UNCLOSED_FENCE_RE = re.compile(r"(?:```|~~~).*\Z", re.DOTALL)
+_MD_HEADING_RE = re.compile(r"^\s*#{1,6}(?:\s+|$)")
+_MD_HR_RE = re.compile(r"^\s*[-*_]{3,}\s*$")
+_MD_QUOTE_PREFIX_RE = re.compile(r"^\s*(?:>\s?)+")
+_PERSONA_MAX_READ_BYTES = 65536
+
+VALID_ROUTES = frozenset({"steer", "quick_reply", "defer", "steer_worker", "spawn_worker", "interrupt"})
+_VALID_ROUTES = VALID_ROUTES
 _ROUTE_ALIASES = {"answer_now": "quick_reply"}
+_PEER_BOT_BLOCKED_ROUTES = frozenset({"interrupt", "steer_worker", "spawn_worker"})
+_TERMINAL_WORKER_STATUSES = frozenset({"completed", "failed", "canceled", "interrupted"})
 _BRIDGE_MARKER = "/api/bridge/v1"
 _BRIDGE_TRIAGE_SEM = threading.Semaphore(2)
 _CONFLICTING_EXTRA_KEYS = (
@@ -116,6 +138,184 @@ _QUESTION_EN_LEAD_RE = re.compile(
     re.IGNORECASE,
 )
 
+_INTERRUPT_BLOCKER_ZH_RE = re.compile(
+    r"(检查|排查|查看|看看|修一下|修复|修改|实现|加上|增加|添加|写一个|写个|按钮|服务|进程|容器|"
+    r"脚本|接口|功能|日志|报错|原因|为什么|为啥|怎么回事|推送|提交|部署|测试)"
+)
+_INTERRUPT_BLOCKER_EN_RE = re.compile(
+    r"\b(check|fix|debug|investigate|inspect|add|implement|create|build|write|why|how|"
+    r"button|service|server|daemon|container|process|script|endpoint|feature|log|logs|"
+    r"error|crash|bug|push|commit|deploy|merge|meeting|docker|nginx|tests?)\b",
+    re.IGNORECASE,
+)
+_INTERRUPT_LEAD_ZH_RE = re.compile(
+    r"^(?:(?:喂|诶|哎|嗨|ray|文鳐|等等|等一下|慢着|麻烦|请|你|能|可以|能不能|请你)[，,\s]*)+",
+    re.IGNORECASE,
+)
+_INTERRUPT_LEAD_EN_RE = re.compile(
+    r"^(?:(?:hey|hi|yo|ray|wait|hold on|hang on|excuse me|please|can you|could you|would you)[,:\s]+)+",
+    re.IGNORECASE,
+)
+_INTERRUPT_WAIT_LEAD_EN_RE = re.compile(r"^(?:(?:hey|hi|yo|ray)[,:\s]+)*(?:wait|hold on|hang on)\b", re.IGNORECASE)
+_INTERRUPT_ZH_RE = re.compile(
+    r"^(?:算了[，,\s]*)?(?:先)?(?:停一下|停下|暂停(?:一下)?|别跑了|别做了|别继续了|停掉|打住|先别管这个了)"
+    r"(?:吧|啦|啊)?(?:[，,\s]*(?:听我说|我有个事|换个方向|先聊这个|说点别的))?(?:吗)?$"
+)
+_INTERRUPT_EN_RE = re.compile(
+    r"^(?:never\s*mind[,:\s]+)?(?:please\s+)?"
+    r"(?:stop(?:\s+(?:that|it|this|everything|now|right\s+now|running|for\s+a\s+(?:sec|second|moment)))?"
+    r"|pause(?:\s+(?:that|it|this|for\s+a\s+(?:sec|second|moment)))?"
+    r"|cancel\s+(?:that|it|this)"
+    r"|abort(?:\s+(?:that|it|this))?)"
+    r"(?:\s*(?:,|and)?\s*(?:please|listen(?:\s+to\s+me)?|hear\s+me\s+out|for\s+a\s+(?:sec|second|moment)))?$",
+    re.IGNORECASE,
+)
+_INTERRUPT_WAIT_LISTEN_EN_RE = re.compile(r"^(?:listen\s+to\s+me|hear\s+me\s+out)$", re.IGNORECASE)
+
+
+def _resolve_home_root(home_root: Path | str | Any | None = None) -> Path:
+    """Resolve assistant home read-only without creating directories or files."""
+    if home_root is None:
+        return assistant_home._resolve_home_path()
+    if isinstance(home_root, (str, Path, os.PathLike)):
+        return Path(os.fspath(home_root)).expanduser()
+    root = getattr(home_root, "root", None)
+    if root is not None:
+        return Path(root).expanduser()
+    return assistant_home._resolve_home_path()
+
+
+def _parse_clean_str(raw: Any, default: str = "") -> str:
+    if not isinstance(raw, str):
+        return default
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return default
+    return raw.strip()
+
+
+def _parse_timeout_s(raw: Any, default: float = DEFAULT_TRIAGE_TIMEOUT_S) -> float:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return default
+        raw = text
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val) or val < MIN_TRIAGE_TIMEOUT_S or val > MAX_TRIAGE_TIMEOUT_S:
+        return default
+    return val
+
+
+def _parse_proactive_checkin_s(raw: Any, default: float = DEFAULT_PROACTIVE_CHECKIN_S) -> float:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return default
+        raw = text
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    if val == 0.0:
+        return 0.0
+    if MIN_PROACTIVE_CHECKIN_S <= val <= MAX_PROACTIVE_CHECKIN_S:
+        return val
+    return default
+
+
+def _normalize_triage_config(raw: dict[str, Any] | None) -> dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    return {
+        "profile": _parse_clean_str(src.get("profile"), ""),
+        "model": _parse_clean_str(src.get("model"), ""),
+        "timeout_s": _parse_timeout_s(src.get("timeout_s"), DEFAULT_TRIAGE_TIMEOUT_S),
+        "proactive_checkin_s": _parse_proactive_checkin_s(
+            src.get("proactive_checkin_s"),
+            DEFAULT_PROACTIVE_CHECKIN_S,
+        ),
+    }
+
+
+def load_triage_config(home_root: Path | None = None) -> dict[str, Any]:
+    """Read-only loader for `assistant.json['triage']` with validated env var overrides."""
+    root = _resolve_home_root(home_root)
+    data = assistant_home._read_json(root / "assistant.json")
+    raw_triage = data.get("triage") if isinstance(data, dict) else None
+    cfg = _normalize_triage_config(raw_triage if isinstance(raw_triage, dict) else None)
+
+    env_profile = os.environ.get("FREEHAND_TRIAGE_PROFILE")
+    if env_profile is not None and env_profile.strip():
+        cfg["profile"] = _parse_clean_str(env_profile, cfg["profile"])
+
+    env_model = os.environ.get("FREEHAND_TRIAGE_MODEL")
+    if env_model is not None and env_model.strip():
+        cfg["model"] = _parse_clean_str(env_model, cfg["model"])
+
+    env_timeout = os.environ.get("FREEHAND_TRIAGE_TIMEOUT_S")
+    if env_timeout is not None and env_timeout.strip():
+        cfg["timeout_s"] = _parse_timeout_s(env_timeout, cfg["timeout_s"])
+
+    env_checkin = os.environ.get("FREEHAND_PROACTIVE_CHECKIN_S")
+    if env_checkin is not None and env_checkin.strip():
+        cfg["proactive_checkin_s"] = _parse_proactive_checkin_s(env_checkin, cfg["proactive_checkin_s"])
+
+    return cfg
+
+
+def load_persona_cue(home_root: Path | None = None, max_chars: int = 400) -> str:
+    """Safely extract the opening persona paragraph from `SELF.md`, redacted and bounded."""
+    if isinstance(max_chars, bool) or max_chars <= 0:
+        return ""
+    try:
+        path = _resolve_home_root(home_root) / "SELF.md"
+        if not path.is_file():
+            return ""
+        with path.open("rb") as fh:
+            raw_bytes = fh.read(_PERSONA_MAX_READ_BYTES)
+        text = raw_bytes.decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return ""
+
+    text = _YAML_FRONTMATTER_RE.sub("", text)
+    text = _HTML_COMMENT_RE.sub(" ", text)
+    text = _UNCLOSED_HTML_COMMENT_RE.sub(" ", text)
+    text = _FENCE_BLOCK_RE.sub("\n\n", text)
+    text = _UNCLOSED_FENCE_RE.sub("\n\n", text)
+
+    para_lines: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            if para_lines:
+                break
+            continue
+        if _MD_HEADING_RE.match(stripped) or _MD_HR_RE.match(stripped):
+            if para_lines:
+                break
+            continue
+        cleaned = _MD_QUOTE_PREFIX_RE.sub("", stripped).strip()
+        if not cleaned:
+            if para_lines:
+                break
+            continue
+        para_lines.append(cleaned)
+
+    if not para_lines:
+        return ""
+    joined = " ".join(" ".join(para_lines).split())
+    if not joined:
+        return ""
+    redacted = asst_providers.redact_error_text(joined, limit=max_chars)
+    return redacted[:max_chars]
+
 
 def _strip_peer_prefix(text: str) -> str:
     return _PEER_PREFIX_RE.sub("", str(text or "").lstrip()).strip()
@@ -135,9 +335,13 @@ def _prefer_zh(text: str) -> bool:
 
 def _clip_line(text: str, limit: int = 160) -> str:
     clean = " ".join(str(text or "").split())
+    if limit <= 0:
+        return ""
     if len(clean) <= limit:
         return clean
-    return clean[: max(1, limit - 1)].rstrip() + "…"
+    if limit == 1:
+        return clean[:1]
+    return clean[: limit - 1].rstrip() + "…"
 
 
 def _pick_non_repeating(candidates: list[str], previous_reply: str = "") -> str:
@@ -257,6 +461,111 @@ def default_defer_ack(
     return _pick_non_repeating(candidates, previous_reply)
 
 
+def default_interrupt_ack(
+    incoming_text: str,
+    *,
+    previous_reply: str = "",
+    active_turn_text: str = "",
+) -> str:
+    task_snip = _clip_line(asst_providers.redact_error_text(active_turn_text, limit=60), 24)
+    if _prefer_zh(incoming_text):
+        if task_snip:
+            candidates = [
+                f"好，我先把「{task_snip}」停下来，你说。",
+                f"收到，先暂停「{task_snip}」，我听着呢。",
+                "好嘞，手头先停下，你说你想改什么。",
+            ]
+        else:
+            candidates = [
+                "好，先停下来，你说。",
+                "收到，先暂停了，我听着呢。",
+                "行，手头先停住，你说吧。",
+            ]
+        return _pick_non_repeating(candidates, previous_reply)
+    if task_snip:
+        candidates = [
+            f'Sure, pausing "{task_snip}" now — go ahead.',
+            f'Got it, stopping "{task_snip}" so we can talk.',
+            "Okay, holding off on that for now — what's up?",
+        ]
+    else:
+        candidates = [
+            "Sure, stopping here — go ahead.",
+            "Got it, paused now — I'm listening.",
+            "Okay, holding off — what would you like to switch to?",
+        ]
+    return _pick_non_repeating(candidates, previous_reply)
+
+
+def default_steer_worker_ack(
+    incoming_text: str,
+    *,
+    worker_title: str = "",
+    worker_id: str = "",
+    previous_reply: str = "",
+) -> str:
+    label = _clip_line(asst_providers.redact_error_text(worker_title or worker_id, limit=60), 28)
+    if _prefer_zh(incoming_text):
+        if label:
+            candidates = [
+                f"好，我把这条补充转给后台的「{label}」了。",
+                f"收到，已经顺手同步给后台任务「{label}」。",
+                f"明白，这就让「{label}」把你的要求带进去。",
+            ]
+        else:
+            candidates = [
+                "好，这条补充已经转给对应的后台任务了。",
+                "收到，已同步给后台在跑的任务。",
+            ]
+        return _pick_non_repeating(candidates, previous_reply)
+    if label:
+        candidates = [
+            f'Got it — passed that update to background worker "{label}".',
+            f'Noted — forwarded your tweak to "{label}".',
+            f'Sure, I\'ve synced that into "{label}" now.',
+        ]
+    else:
+        candidates = [
+            "Got it — passed that update to the background worker.",
+            "Noted — forwarded your instructions to the running worker.",
+        ]
+    return _pick_non_repeating(candidates, previous_reply)
+
+
+def default_spawn_worker_ack(
+    incoming_text: str,
+    *,
+    worker_title: str = "",
+    previous_reply: str = "",
+) -> str:
+    label = _clip_line(asst_providers.redact_error_text(worker_title, limit=60), 28)
+    if _prefer_zh(incoming_text):
+        if label:
+            candidates = [
+                f"好，这个单独开个后台任务「{label}」并行跑，不耽误我手头这件。",
+                f"收到，已经把「{label}」丢到后台并行处理了，做完喊你。",
+                f"明白，另起了一个后台任务「{label}」，有结果马上告诉你。",
+            ]
+        else:
+            candidates = [
+                "好，这个单独开个后台任务并行跑，不打断我手头的工作。",
+                "收到，已经丢后台并行处理了，跑完就通知你。",
+            ]
+        return _pick_non_repeating(candidates, previous_reply)
+    if label:
+        candidates = [
+            f'Got it — spun up a separate background worker for "{label}" so my current task keeps moving.',
+            f'On it — started "{label}" in the background and I\'ll report back once it finishes.',
+            f'Sure, kicked off "{label}" in parallel without interrupting this turn.',
+        ]
+    else:
+        candidates = [
+            "Got it — spun that off into a separate background worker so I can keep going here.",
+            "On it — running that in the background now; I'll update you when it finishes.",
+        ]
+    return _pick_non_repeating(candidates, previous_reply)
+
+
 def format_steered_note(incoming_text: str, *, limit: int = 160) -> str:
     clipped = _clip_line(incoming_text, limit)
     if _prefer_zh(incoming_text):
@@ -311,6 +620,179 @@ def is_question_like(text: str) -> bool:
     if _QUESTION_EN_LEAD_RE.search(clean):
         return True
     return False
+
+
+def is_natural_interrupt_request(text: str) -> bool:
+    """High-precision detector for explicit requests to pause/stop the active turn and listen."""
+    clean = " ".join(_strip_peer_prefix(text).split())
+    if not clean or len(clean) > 64:
+        return False
+    if is_pure_status_query(clean) or classify_meta_communication(clean):
+        return False
+    if _INTERRUPT_BLOCKER_ZH_RE.search(clean) or _INTERRUPT_BLOCKER_EN_RE.search(clean):
+        return False
+    bare = _TRAILING_PUNCT_RE.sub("", clean).strip()
+    if not bare:
+        return False
+
+    zh_body = _INTERRUPT_LEAD_ZH_RE.sub("", bare).strip()
+    if zh_body and _INTERRUPT_ZH_RE.match(zh_body):
+        return True
+
+    has_wait_lead = bool(_INTERRUPT_WAIT_LEAD_EN_RE.match(bare))
+    en_body = _INTERRUPT_LEAD_EN_RE.sub("", bare).strip()
+    if en_body and _INTERRUPT_EN_RE.match(en_body):
+        return True
+    if has_wait_lead and en_body and _INTERRUPT_WAIT_LISTEN_EN_RE.match(en_body):
+        return True
+    return False
+
+
+def build_proactive_checkin_message(
+    active_turn_text: str,
+    *,
+    elapsed_s: float = 0.0,
+    step_elapsed_s: float = 0.0,
+    tool_name: str = "",
+    doing: str = "",
+    retrying: bool = False,
+    tool_count: int = 0,
+    lang: str = "",
+) -> str:
+    """Build one concise, natural human check-in sentence for long-running active turns."""
+    norm_lang = i18n._normalize_override(lang) if lang else None
+    if norm_lang in i18n.SUPPORTED_LANGUAGES:
+        zh = norm_lang == "zh"
+    else:
+        zh = i18n.resolve_language() == "zh"
+
+    task_snip = _clip_line(asst_providers.redact_error_text(active_turn_text, limit=80), 36)
+    doing_snip = _clip_line(asst_providers.redact_error_text(doing, limit=80), 40)
+    tool_snip = _clip_line(asst_providers.redact_error_text(tool_name, limit=40), 28)
+    step_snip = doing_snip or tool_snip
+    n_tools = max(0, int(tool_count or 0))
+    dur_text = _format_duration_natural(elapsed_s, zh=zh)
+    step_dur = _format_duration_natural(step_elapsed_s, zh=zh) if float(step_elapsed_s or 0.0) >= 15.0 else ""
+
+    if zh:
+        task_part = f"「{task_snip}」" if task_snip else "手头这件任务"
+        if retrying:
+            return f"跟你说一声，{task_part}还在跑（{dur_text}），刚碰上连接抖动在自动重试，一连上就继续。"
+        if step_snip:
+            step_detail = f"这一步已跑{step_dur}" if step_dur else (f"已做 {n_tools} 步" if n_tools > 0 else "")
+            extra = f"，{step_detail}" if step_detail else ""
+            return f"跟你说一声，{task_part}还在推进（{dur_text}），眼下正在「{step_snip}」{extra}，有结果马上发你。"
+        tool_part = f"，已跑 {n_tools} 步" if n_tools > 0 else ""
+        return f"跟你说一声，{task_part}还在整理分析中（{dur_text}{tool_part}），弄完立刻回你。"
+
+    task_part = f'"{task_snip}"' if task_snip else "your task"
+    if retrying:
+        return (
+            f"Quick heads-up — still on {task_part} ({dur_text}), "
+            "retrying a connection hiccup and continuing once up."
+        )
+    if step_snip:
+        step_detail = (
+            f"this step has taken {step_dur}"
+            if step_dur
+            else (f"{n_tools} step(s) in" if n_tools > 0 else "")
+        )
+        extra = f" ({step_detail})" if step_detail else ""
+        return f'Quick heads-up — still moving on {task_part} ({dur_text}), currently on "{step_snip}"{extra}.'
+    tool_part = f", {n_tools} step(s) in" if n_tools > 0 else ""
+    return (
+        f"Quick heads-up — still working through {task_part} ({dur_text}{tool_part}); "
+        "I'll share the result once ready."
+    )
+
+
+def _normalize_active_workers(active_workers: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Filter to live queued/running worker dicts with safe redacted titles and elapsed seconds."""
+    if not active_workers:
+        return []
+    now_ts = time.time()
+    out: list[dict[str, Any]] = []
+    for item in active_workers:
+        if not isinstance(item, dict):
+            continue
+        raw_status = str(item.get("status") or "running").strip().lower()
+        if raw_status in _TERMINAL_WORKER_STATUSES:
+            continue
+        status = "queued" if raw_status == "queued" else "running"
+        wid = str(item.get("id") or "").strip()
+        raw_title = str(item.get("title") or "").strip()
+        if not raw_title:
+            prompt_text = str(item.get("prompt") or "").strip()
+            raw_title = prompt_text.splitlines()[0] if prompt_text else wid
+        title = _clip_line(asst_providers.redact_error_text(raw_title, limit=80), 28)
+        elapsed_s: float | None = None
+        raw_elapsed = item.get("elapsed_s")
+        if not isinstance(raw_elapsed, bool) and raw_elapsed is not None:
+            try:
+                cand = float(raw_elapsed)
+                if math.isfinite(cand) and cand >= 0.0:
+                    elapsed_s = cand
+            except (TypeError, ValueError):
+                elapsed_s = None
+        if elapsed_s is None:
+            for ts_key in ("started_at", "created_at"):
+                raw_ts = item.get(ts_key)
+                if isinstance(raw_ts, bool) or raw_ts is None:
+                    continue
+                try:
+                    ts_val = float(raw_ts)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(ts_val) and ts_val > 0.0:
+                    elapsed_s = max(0.0, now_ts - ts_val)
+                    break
+        out.append({"id": wid, "status": status, "title": title or wid or "worker", "elapsed_s": elapsed_s})
+    return out
+
+
+def _format_worker_brief(worker: dict[str, Any], *, zh: bool) -> str:
+    title = str(worker.get("title") or worker.get("id") or "worker")
+    status = str(worker.get("status") or "running")
+    elapsed_s = worker.get("elapsed_s")
+    if zh:
+        st_label = "排队中" if status == "queued" else "运行中"
+        dur = f"·{_format_duration_natural(elapsed_s, zh=True)}" if elapsed_s is not None else ""
+        return f"「{title}」（{st_label}{dur}）"
+    st_label = "queued" if status == "queued" else "running"
+    dur = f", {_format_duration_natural(elapsed_s, zh=False)}" if elapsed_s is not None else ""
+    return f'"{title}" ({st_label}{dur})'
+
+
+def _format_workers_clause(workers: list[dict[str, Any]], *, zh: bool) -> str:
+    if not workers:
+        return ""
+    briefs = [_format_worker_brief(w, zh=zh) for w in workers[:2]]
+    if len(workers) == 1:
+        return briefs[0]
+    if len(workers) == 2:
+        return f"{briefs[0]}和{briefs[1]}" if zh else f"{briefs[0]} and {briefs[1]}"
+    rest = len(workers) - 2
+    if zh:
+        return f"{briefs[0]}、{briefs[1]}等 {len(workers)} 个后台任务"
+    return f"{briefs[0]}, {briefs[1]}, and {rest} other background worker(s)"
+
+
+def _extract_last_assistant_reply(recent_conversation: list[dict[str, str]] | None) -> str:
+    if not recent_conversation:
+        return ""
+    for item in reversed(recent_conversation):
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        if role in ("assistant", "ray"):
+            txt = str(item.get("text") or item.get("content") or "").strip()
+            if txt:
+                return txt
+        for key in ("assistant", "reply"):
+            txt = str(item.get(key) or "").strip()
+            if txt:
+                return txt
+    return ""
 
 
 def _format_duration_natural(elapsed_s: float, *, zh: bool) -> str:
@@ -375,7 +857,7 @@ def _describe_live_progress(
     return task_snip, step_snip, dur_text
 
 
-def synthesize_status_reply(
+def build_live_status_reply(
     incoming_text: str,
     *,
     active_turn_text: str = "",
@@ -386,9 +868,17 @@ def synthesize_status_reply(
     elapsed_s: float = 0.0,
     retrying: bool = False,
     previous_reply: str = "",
+    active_workers: list[dict[str, Any]] | None = None,
+    persona_cue: str = "",
+    recent_conversation: list[dict[str, str]] | None = None,
+    triage_config: dict[str, Any] | None = None,
+    is_peer_bot: bool = False,
 ) -> str:
-    """Synthesize a concise, natural real-time status answer without touching the active task."""
+    """Synthesize a concise, natural real-time status answer covering foreground and active workers."""
+    del persona_cue, triage_config, is_peer_bot
     zh = _prefer_zh(incoming_text)
+    eff_prev = previous_reply or _extract_last_assistant_reply(recent_conversation)
+    workers = _normalize_active_workers(active_workers)
     task_snip, step_snip, dur_text = _describe_live_progress(
         zh=zh,
         active_turn_text=active_turn_text,
@@ -400,6 +890,52 @@ def synthesize_status_reply(
         retrying=retrying,
     )
     n_tools = max(0, int(active_tool_count or 0))
+    if workers:
+        workers_clause = _format_workers_clause(workers, zh=zh)
+        if zh:
+            tool_part = f"已执行 {n_tools} 步，" if n_tools > 0 else ""
+            if retrying:
+                fg = f"前台「{task_snip}」刚在重试模型连接（{dur_text}）" if task_snip else (
+                    f"前台任务刚在重试模型连接（{dur_text}）"
+                )
+            elif task_snip and step_snip:
+                fg = f"前台在跑「{task_snip}」（到「{step_snip}」，{tool_part}{dur_text}）"
+            elif task_snip:
+                fg = f"前台在处理「{task_snip}」（{tool_part}{dur_text}）"
+            elif step_snip:
+                fg = f"前台正在「{step_snip}」（{tool_part}{dur_text}）"
+            else:
+                fg = f"前台正在跟进上一条任务（{tool_part}{dur_text}）"
+            candidates = [
+                f"{fg}，后台还有{workers_clause}在推进，有结果马上发你。",
+                f"{fg}；同时后台跑着{workers_clause}，完事一并回传。",
+            ]
+            return _pick_non_repeating(candidates, eff_prev)
+
+        tool_part = f"{n_tools} tool step(s), " if n_tools > 0 else ""
+        if retrying:
+            fg = (
+                f'up front I\'m retrying the connection for "{task_snip}" ({dur_text})'
+                if task_snip
+                else f"up front I'm retrying the model connection ({dur_text})"
+            )
+        elif task_snip and step_snip:
+            fg = f'up front I\'m on "{task_snip}" at "{step_snip}" ({tool_part}{dur_text})'
+        elif task_snip:
+            fg = f'up front I\'m working on "{task_snip}" ({tool_part}{dur_text})'
+        elif step_snip:
+            fg = f'up front I\'m at "{step_snip}" ({tool_part}{dur_text})'
+        else:
+            fg = f"up front I'm wrapping up your previous task ({tool_part}{dur_text})"
+        candidates = [
+            f"{fg}, and in the background {workers_clause} are still going — I'll update you once they land.",
+            (
+                f"{fg}; meanwhile {workers_clause} are in the background "
+                "and I'll report back as soon as anything finishes."
+            ),
+        ]
+        return _pick_non_repeating(candidates, eff_prev)
+
     if zh:
         tool_part = f"已执行 {n_tools} 步，" if n_tools > 0 else ""
         if retrying:
@@ -429,7 +965,7 @@ def synthesize_status_reply(
                 f"正在处理上一条任务（{tool_part}{dur_text}），还在分析中，好了一定第一时间发你。",
                 f"刚在跟进你上一条请求（{dur_text}），还没停下，完成后马上告诉你。",
             ]
-        return _pick_non_repeating(candidates, previous_reply)
+        return _pick_non_repeating(candidates, eff_prev)
 
     tool_part = f"{n_tools} tool step(s) so far, " if n_tools > 0 else ""
     if retrying:
@@ -462,7 +998,33 @@ def synthesize_status_reply(
             f"Still working on your previous task ({tool_part}{dur_text}). I'll let you know as soon as it finishes.",
             f"Currently processing your previous request ({dur_text}) — I'll send the result once ready.",
         ]
-    return _pick_non_repeating(candidates, previous_reply)
+    return _pick_non_repeating(candidates, eff_prev)
+
+
+def synthesize_status_reply(
+    incoming_text: str,
+    *,
+    active_turn_text: str = "",
+    active_doing: dict[str, Any] | None = None,
+    active_tool_count: int = 0,
+    active_recent_steps: list[str] | None = None,
+    active_reasoning: str = "",
+    elapsed_s: float = 0.0,
+    retrying: bool = False,
+    previous_reply: str = "",
+) -> str:
+    """Backwards-compatible wrapper delegating to `build_live_status_reply`."""
+    return build_live_status_reply(
+        incoming_text,
+        active_turn_text=active_turn_text,
+        active_doing=active_doing,
+        active_tool_count=active_tool_count,
+        active_recent_steps=active_recent_steps,
+        active_reasoning=active_reasoning,
+        elapsed_s=elapsed_s,
+        retrying=retrying,
+        previous_reply=previous_reply,
+    )
 
 
 def synthesize_meta_reply(
@@ -477,6 +1039,7 @@ def synthesize_meta_reply(
     elapsed_s: float = 0.0,
     retrying: bool = False,
     previous_reply: str = "",
+    active_workers: list[dict[str, Any]] | None = None,
 ) -> str:
     """Reply naturally to meta-communication/complaints/courtesies without polluting the task."""
     zh = _prefer_zh(incoming_text)
@@ -492,7 +1055,7 @@ def synthesize_meta_reply(
         )
         return _pick_non_repeating(candidates, previous_reply)
 
-    status = synthesize_status_reply(
+    status = build_live_status_reply(
         incoming_text,
         active_turn_text=active_turn_text,
         active_doing=active_doing,
@@ -502,6 +1065,7 @@ def synthesize_meta_reply(
         elapsed_s=elapsed_s,
         retrying=retrying,
         previous_reply=previous_reply,
+        active_workers=active_workers,
     )
     if kind == "bot_complaint":
         candidates = (
@@ -544,15 +1108,26 @@ def fallback_busy_decision(
     retrying: bool = False,
     previous_reply: str = "",
     is_peer_bot: bool = False,
+    active_workers: list[dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Deterministic safe fallback when side-channel LLM triage fails, times out, or is unavailable."""
     if is_peer_bot:
         return {"route": "defer", "ack": "", "reply": ""}
+    if is_natural_interrupt_request(incoming_text):
+        return {
+            "route": "interrupt",
+            "ack": default_interrupt_ack(
+                incoming_text,
+                previous_reply=previous_reply,
+                active_turn_text=active_turn_text,
+            ),
+            "reply": "",
+        }
     if is_pure_status_query(incoming_text):
         return {
             "route": "quick_reply",
             "ack": "",
-            "reply": synthesize_status_reply(
+            "reply": build_live_status_reply(
                 incoming_text,
                 active_turn_text=active_turn_text,
                 active_doing=active_doing,
@@ -562,6 +1137,7 @@ def fallback_busy_decision(
                 elapsed_s=elapsed_s,
                 retrying=retrying,
                 previous_reply=previous_reply,
+                active_workers=active_workers,
             ),
         }
     meta = classify_meta_communication(incoming_text)
@@ -580,6 +1156,7 @@ def fallback_busy_decision(
                 elapsed_s=elapsed_s,
                 retrying=retrying,
                 previous_reply=previous_reply,
+                active_workers=active_workers,
             ),
         }
     if is_question_like(incoming_text):
@@ -700,8 +1277,102 @@ def _parse_triage_json(raw: str) -> dict[str, str] | None:
             reply = obj.get("reply").strip() if isinstance(obj.get("reply"), str) else ""
             if route == "quick_reply" and not reply:
                 continue
+            if route == "steer_worker":
+                raw_wid = obj.get("target_worker_id")
+                if not isinstance(raw_wid, str):
+                    raw_wid = obj.get("worker_id")
+                raw_msg = obj.get("worker_message")
+                if not isinstance(raw_msg, str):
+                    raw_msg = obj.get("message")
+                return {
+                    "route": "steer_worker",
+                    "ack": ack,
+                    "reply": "",
+                    "target_worker_id": raw_wid.strip() if isinstance(raw_wid, str) else "",
+                    "worker_message": raw_msg.strip() if isinstance(raw_msg, str) else "",
+                }
+            if route == "spawn_worker":
+                raw_title = obj.get("worker_title")
+                if not isinstance(raw_title, str):
+                    raw_title = obj.get("title")
+                raw_prompt = obj.get("worker_prompt")
+                if not isinstance(raw_prompt, str):
+                    raw_prompt = obj.get("prompt")
+                return {
+                    "route": "spawn_worker",
+                    "ack": ack,
+                    "reply": "",
+                    "worker_title": raw_title.strip() if isinstance(raw_title, str) else "",
+                    "worker_prompt": raw_prompt.strip() if isinstance(raw_prompt, str) else "",
+                }
             return {"route": route, "ack": ack, "reply": reply}
     return None
+
+
+def _finalize_triage_decision(
+    parsed: dict[str, str],
+    incoming_text: str,
+    *,
+    active_workers: list[dict[str, Any]] | None = None,
+    active_turn_text: str = "",
+    previous_reply: str = "",
+    is_peer_bot: bool = False,
+) -> dict[str, str]:
+    """Enforce peer-bot redlines and strict worker payload/ID validation on parsed routes."""
+    route = str(parsed.get("route") or "").strip().lower()
+    if is_peer_bot and route in _PEER_BOT_BLOCKED_ROUTES:
+        return {"route": "defer", "ack": "", "reply": ""}
+
+    if route == "steer_worker":
+        active_ids = {w["id"] for w in _normalize_active_workers(active_workers) if w["id"]}
+        target_id = str(parsed.get("target_worker_id") or "").strip()
+        worker_msg = str(parsed.get("worker_message") or "").strip()
+        if target_id not in active_ids or not worker_msg:
+            return {
+                "route": "defer",
+                "ack": default_defer_ack(
+                    incoming_text,
+                    previous_reply=previous_reply,
+                    active_turn_text=active_turn_text,
+                    is_question=is_question_like(incoming_text),
+                ),
+                "reply": "",
+            }
+        return {
+            "route": "steer_worker",
+            "ack": str(parsed.get("ack") or "").strip(),
+            "reply": "",
+            "target_worker_id": target_id,
+            "worker_message": worker_msg,
+        }
+
+    if route == "spawn_worker":
+        worker_title = _clip_line(str(parsed.get("worker_title") or ""), 80)
+        worker_prompt = str(parsed.get("worker_prompt") or "").strip()
+        if not worker_title or not worker_prompt:
+            return {
+                "route": "defer",
+                "ack": default_defer_ack(
+                    incoming_text,
+                    previous_reply=previous_reply,
+                    active_turn_text=active_turn_text,
+                    is_question=is_question_like(incoming_text),
+                ),
+                "reply": "",
+            }
+        return {
+            "route": "spawn_worker",
+            "ack": str(parsed.get("ack") or "").strip(),
+            "reply": "",
+            "worker_title": worker_title,
+            "worker_prompt": worker_prompt,
+        }
+
+    return {
+        "route": route,
+        "ack": str(parsed.get("ack") or "").strip(),
+        "reply": str(parsed.get("reply") or "").strip(),
+    }
 
 
 class _TriageAgent(Agent):
@@ -779,6 +1450,10 @@ def _build_triage_prompts(
     active_reasoning: str = "",
     elapsed_s: float = 0.0,
     recent_side_exchanges: list[dict[str, str]] | None = None,
+    active_workers: list[dict[str, Any]] | None = None,
+    persona_cue: str = "",
+    recent_conversation: list[dict[str, str]] | None = None,
+    is_peer_bot: bool = False,
 ) -> tuple[str, str]:
     zh = _prefer_zh(incoming_text)
     steps = [
@@ -790,6 +1465,7 @@ def _build_triage_prompts(
     reason_clip = _clip_line(asst_providers.redact_error_text(active_reasoning, limit=300), 260)
     recall_clip = str(recalled_context or "").strip()[:800]
     incoming_clip = str(incoming_text or "").strip()[:1200]
+    persona_clip = asst_providers.redact_error_text(persona_cue, limit=400) if str(persona_cue or "").strip() else ""
     dur_text = _format_duration_natural(elapsed_s, zh=zh)
 
     doing_str = ""
@@ -810,27 +1486,71 @@ def _build_triage_prompts(
         if u or r:
             side_lines.append(f"User: {u} -> Ray ({rt}): {r}")
 
+    conv_lines: list[str] = []
+    for turn in (recent_conversation or [])[-6:]:
+        if not isinstance(turn, dict):
+            continue
+        role = str(turn.get("role") or "").strip().lower()
+        if role:
+            body = _clip_line(
+                asst_providers.redact_error_text(str(turn.get("text") or turn.get("content") or ""), limit=180),
+                160,
+            )
+            if body:
+                label = "User" if role in ("user", "owner", "human") else "Ray"
+                conv_lines.append(f"{label}: {body}")
+        else:
+            u = _clip_line(asst_providers.redact_error_text(str(turn.get("user") or ""), limit=140), 120)
+            a = _clip_line(
+                asst_providers.redact_error_text(str(turn.get("assistant") or turn.get("reply") or ""), limit=180),
+                160,
+            )
+            if u or a:
+                conv_lines.append(f"User: {u} -> Ray: {a}")
+
+    live_workers = _normalize_active_workers(active_workers)
+    worker_lines: list[str] = []
+    for w in live_workers:
+        dur = _format_duration_natural(w["elapsed_s"], zh=zh) if w["elapsed_s"] is not None else ""
+        dur_tag = f", {dur}" if dur else ""
+        worker_lines.append(f'- id={w["id"] or "(none)"} | status={w["status"]}{dur_tag} | title={w["title"]}')
+
     if zh:
-        sys_prompt = (
-            "你是 Ray 的并行听觉分诊器。Ray 当前正在执行后台任务，此时对方发来了新消息。\n"
+        sys_parts = [
+            "你是 Ray 的并行听觉分诊器。Ray 当前正在执行后台任务，此时对方发来了新消息。",
+        ]
+        if persona_clip:
+            sys_parts.append(f"人设与语气摘要（回复须保持同人设、自然口语）：\n{persona_clip}")
+        sys_parts.append(
             "你没有任何工具可用，只输出一个严格的 JSON 对象，不要附加解释文字：\n"
-            '{"route": "steer"|"quick_reply"|"defer", "ack": "简短自然的确认", "reply": "仅 quick_reply 填写"}\n\n'
+            '{"route": "quick_reply"|"steer"|"steer_worker"|"spawn_worker"|"interrupt"|"defer", '
+            '"ack": "简短自然的确认", "reply": "仅 quick_reply 填写", '
+            '"target_worker_id": "仅 steer_worker 填写活跃 worker id", '
+            '"worker_message": "仅 steer_worker 填写发给该 worker 的简洁指令", '
+            '"worker_title": "仅 spawn_worker 填写简短标题", '
+            '"worker_prompt": "仅 spawn_worker 填写带必要上下文的独立简报"}\n\n'
             "分诊规则（必须像真人助理一样自然，严禁机械模板腔）：\n"
-            '- "quick_reply"：以下情况必选 quick_reply，绝不塞进当前任务：\n'
-            "  1) 进度/状态追问（你在干什么、干嘛呢、进展怎么样、到哪一步了、卡住了吗、还要多久等）"
-            "——结合下面真实运行进展用自然口语直接回复；\n"
-            "  2) 情绪吐槽、元沟通、纠正互动方式（如“我问你在干什么你加进任务干啥”“别塞任务里”）、"
-            "闲聊、致谢或无需跑工具就能答复的轻量提问——直接自然回应，切忌重复上一句措辞；\n"
-            "  填在 reply 中，ack 留空。\n"
-            '- "steer"：只有明确针对当前正在执行任务的补充需求、纠偏、约束或追加要求'
-            "（如“顺便把英文版也改了”“先别推送”“换用 B 接口”）才选 steer。"
-            "在 ack 里写 1 句简短、贴合语境的真人确认（不要用“已补充进当前任务（正在执行中…）”这种套话）。\n"
-            '- "defer"：明确与当前任务独立、且确实需要执行工具、读文件、写代码或联网调研的新任务。'
-            "在 ack 里自然说明手头正在忙什么、做完接着处理。\n"
+            '- "quick_reply"：进度/状态追问（同时交代前台与活跃后台任务）、情绪吐槽、元沟通、纠正互动方式'
+            "（如“别塞任务里”）、闲聊、致谢或无需跑工具即可答复的轻量提问；"
+            "结合近期对话与人设直接自然答复在 reply 中，ack 留空。\n"
+            '- "steer"：明确针对当前前台主任务的补充需求、纠偏、约束或追加要求'
+            "（如“顺便把英文版也改了”“先别推送”）。在 ack 里写 1 句简短自然的真人确认。\n"
+            '- "steer_worker"：明确针对下方某一个活跃后台 worker 的补充或纠偏；'
+            "target_worker_id 必须逐字命中下方活跃 worker 列表中的 id，并填写简洁的 worker_message；"
+            "如果不确定对应哪个 worker，改选 defer。\n"
+            '- "spawn_worker"：**宁合勿拆**：只有明确与当前主任务及所有活跃任务零耦合且需耗时执行的新任务'
+            "才可 spawn_worker；任何跨任务关联、需连续思考或拿不准关联度的请求一律留给主脑 defer 或 steer。"
+            "选用时填写简短 worker_title 与包含完整上下文简报的 worker_prompt。\n"
+            '- "interrupt"：用户明确要求立刻叫停当前主任务、切换话题或方向（如“先停一下听我说”）。\n'
+            '- "defer"：排入主脑队列等待当前任务收尾后处理，并在 ack 里自然说明手头在忙什么。\n'
             "绝对不要因为拿不准就把提问、吐槽或元沟通误判为 steer；拿不准时宁可 quick_reply 或 defer。"
         )
+        if is_peer_bot:
+            sys_parts.append("安全约束：当前发言方是 peer bot，严禁选择 interrupt、steer_worker 或 spawn_worker。")
+        sys_prompt = "\n\n".join(sys_parts)
+
         lines = [
-            f"当前任务：{task_clip or '（正在执行中）'}",
+            f"当前主任务：{task_clip or '（正在执行中）'}",
             f"已运行时长：{dur_text} | 已执行工具次数：{max(0, int(active_tool_count))}",
         ]
         if doing_str:
@@ -839,6 +1559,10 @@ def _build_triage_prompts(
             lines.append(f"最新进展/思考摘要：{reason_clip}")
         if steps:
             lines.append("最近步骤：" + " | ".join(steps))
+        if worker_lines:
+            lines.append("当前活跃后台 worker：\n" + "\n".join(worker_lines))
+        if conv_lines:
+            lines.append("近期主对话摘要：\n" + "\n".join(conv_lines))
         if side_lines:
             lines.append("近期忙时对话（注意衔接上下文，避免重复措辞）：\n" + "\n".join(side_lines))
         if recall_clip:
@@ -846,26 +1570,43 @@ def _build_triage_prompts(
         lines.append(f"刚发来的新消息：\n{incoming_clip}")
         return sys_prompt, "\n".join(lines)
 
-    sys_prompt = (
+    sys_parts = [
         "You are Ray's concurrent listening triage classifier. Ray is busy executing an active task and "
-        "a new message just arrived.\n"
+        "a new message just arrived.",
+    ]
+    if persona_clip:
+        sys_parts.append(f"Persona & tone cue (stay in character, natural voice):\n{persona_clip}")
+    sys_parts.append(
         "You have NO tools. Reply with ONLY one strict JSON object and no extra prose:\n"
-        '{"route": "steer"|"quick_reply"|"defer", "ack": "brief natural ack", "reply": "only for quick_reply"}\n\n'
+        '{"route": "quick_reply"|"steer"|"steer_worker"|"spawn_worker"|"interrupt"|"defer", '
+        '"ack": "brief natural ack", "reply": "only for quick_reply", '
+        '"target_worker_id": "only for steer_worker, exact active worker id", '
+        '"worker_message": "only for steer_worker, concise instruction", '
+        '"worker_title": "only for spawn_worker, short title", '
+        '"worker_prompt": "only for spawn_worker, self-contained brief with context"}\n\n'
         "Routing rules (sound like a natural human assistant, never robotic templates):\n"
-        '- "quick_reply": ALWAYS choose quick_reply (never steer into the task) for:\n'
-        "  1) Status/progress inquiries ('what are you doing?', 'any progress?', 'what step?', 'stuck?', "
-        "'how much longer?') — answer naturally using the live progress below;\n"
-        "  2) Meta-communication, complaints about interaction style ('why did you add that to the task?', "
-        "'stop putting this in the task'), thanks, casual chat, or lightweight questions answerable without "
-        "tools — respond directly and naturally without repeating your previous wording;\n"
-        "  Put the answer in `reply` and leave `ack` empty.\n"
-        '- "steer": ONLY choose steer for explicit supplements, constraints, or corrections to the SAME '
-        "active task (e.g., 'also update the English version', 'hold off on pushing', 'use endpoint B'). "
-        "Write one brief, context-aware human confirmation in `ack` (avoid robotic boilerplate).\n"
-        '- "defer": genuinely separate new tasks that require tools, files, code edits, or web research. '
-        "Briefly say what you're finishing first and that you'll pick this up right after.\n"
+        '- "quick_reply": status/progress inquiries (cover both foreground task and active background workers), '
+        "meta-communication, complaints about interaction style, thanks, casual chat, or lightweight questions "
+        "answerable without tools — answer directly in `reply` using persona and conversation context; "
+        "leave `ack` empty.\n"
+        '- "steer": explicit supplements, constraints, or corrections to the SAME foreground active task. '
+        "Write one brief, context-aware confirmation in `ack`.\n"
+        '- "steer_worker": explicit follow-up or correction aimed at one specific active background worker '
+        "listed below; `target_worker_id` MUST exactly match a listed active worker id and `worker_message` "
+        "must be concise. If unsure which worker, choose `defer`.\n"
+        '- "spawn_worker": prefer consolidating over splitting: ONLY choose `spawn_worker` for a new task '
+        "that is clearly decoupled (zero coupling) from the active task and all active workers AND genuinely "
+        "time-consuming. Any cross-task dependency, continuous thinking, or uncertain coupling MUST stay with "
+        "the main brain via `defer` or `steer`. Provide `worker_title` and a contextual `worker_prompt`.\n"
+        '- "interrupt": the user explicitly wants to stop/pause the current turn right now to switch topic or '
+        "direction.\n"
+        '- "defer": queue for the main brain to handle right after the current task wraps up.\n'
         "Never default ambiguous questions, complaints, or meta-comments to steer; prefer quick_reply or defer."
     )
+    if is_peer_bot:
+        sys_parts.append("Safety rule: sender is a peer bot — never return interrupt, steer_worker, or spawn_worker.")
+    sys_prompt = "\n\n".join(sys_parts)
+
     lines = [
         f"Active task: {task_clip or '(in progress)'}",
         f"Elapsed: {dur_text} | Tools run so far: {max(0, int(active_tool_count))}",
@@ -876,6 +1617,10 @@ def _build_triage_prompts(
         lines.append(f"Latest progress/thought summary: {reason_clip}")
     if steps:
         lines.append("Recent steps: " + " | ".join(steps))
+    if worker_lines:
+        lines.append("Active background workers:\n" + "\n".join(worker_lines))
+    if conv_lines:
+        lines.append("Recent conversation context:\n" + "\n".join(conv_lines))
     if side_lines:
         lines.append("Recent busy side-exchanges (stay coherent and vary phrasing):\n" + "\n".join(side_lines))
     if recall_clip:
@@ -902,71 +1647,82 @@ def _extract_base_cfg(controller: Any) -> dict[str, Any] | None:
     return None
 
 
-def classify_and_maybe_reply(
-    controller: Any,
-    incoming_text: str,
-    *,
-    active_turn_text: str = "",
-    active_tool_count: int = 0,
-    active_recent_steps: list[str] | None = None,
-    recalled_context: str = "",
-    active_doing: dict[str, Any] | None = None,
-    active_reasoning: str = "",
-    elapsed_s: float = 0.0,
-    recent_side_exchanges: list[dict[str, str]] | None = None,
-    retrying: bool = False,
-    is_peer_bot: bool = False,
-    timeout_s: float | None = None,
-    runner: Callable[[str], str] | None = None,
-) -> dict[str, str] | None:
-    """Classify a busy-turn inbound message into steer, quick_reply, or defer within timeout_s."""
-    # Pure human status questions return live progress instantaneously with zero LLM latency or failure risk.
-    if runner is None and not is_peer_bot and is_pure_status_query(incoming_text):
-        prev_reply = ""
-        if recent_side_exchanges:
-            prev_reply = str((recent_side_exchanges[-1] or {}).get("reply") or "")
-        return {
-            "route": "quick_reply",
-            "ack": "",
-            "reply": synthesize_status_reply(
-                incoming_text,
-                active_turn_text=active_turn_text,
-                active_doing=active_doing,
-                active_tool_count=active_tool_count,
-                active_recent_steps=active_recent_steps,
-                active_reasoning=active_reasoning,
-                elapsed_s=elapsed_s,
-                retrying=retrying,
-                previous_reply=prev_reply,
-            ),
-        }
-
-    sys_prompt, user_prompt = _build_triage_prompts(
-        incoming_text,
-        active_turn_text=active_turn_text,
-        active_tool_count=active_tool_count,
-        active_recent_steps=active_recent_steps,
-        recalled_context=recalled_context,
-        active_doing=active_doing,
-        active_reasoning=active_reasoning,
-        elapsed_s=elapsed_s,
-        recent_side_exchanges=recent_side_exchanges,
+def _cfg_identity(cfg: dict[str, Any] | None) -> tuple[str, str, str, str]:
+    if not isinstance(cfg, dict):
+        return ("", "", "", "")
+    return (
+        str(cfg.get("provider") or "").strip().lower(),
+        str(cfg.get("api_base") or "").strip().rstrip("/"),
+        str(cfg.get("model") or "").strip(),
+        str(cfg.get("profile_name") or "").strip().lower(),
     )
-    base_cfg: dict[str, Any] | None = None
-    if runner is None:
-        base_cfg = _extract_base_cfg(controller)
-        if not base_cfg:
-            _log_triage_failure("missing_config")
-            return None
 
-    is_bridge = bool(base_cfg is not None and _is_subscription_bridge(base_cfg))
-    eff_timeout_s = float(timeout_s) if timeout_s is not None else (15.0 if is_bridge else 12.0)
 
+def _resolve_triage_attempts(
+    controller: Any,
+    triage_cfg: dict[str, Any],
+) -> list[tuple[str, dict[str, Any]]]:
+    """Resolve ordered `(label, cfg)` attempts: optional fast profile/model first, then main."""
+    base_cfg = _extract_base_cfg(controller)
+    profile_name = str(triage_cfg.get("profile") or "").strip()
+    model_override = str(triage_cfg.get("model") or "").strip()
+
+    if profile_name:
+        bridge_url = (
+            str(base_cfg.get("api_base") or "")
+            if (base_cfg is not None and _is_subscription_bridge(base_cfg))
+            else ""
+        )
+        try:
+            overrides = asst_providers.ProviderStore().profile_overrides_by_name(
+                profile_name,
+                model=(model_override or None),
+                bridge_url=bridge_url,
+            )
+            fast_cfg = dict(overrides)
+        except Exception as exc:  # noqa: BLE001
+            _log_triage_failure(
+                "fast_profile_error",
+                cfg={"provider": "profile", "model": profile_name},
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+            return [("main", base_cfg)] if base_cfg else []
+        attempts: list[tuple[str, dict[str, Any]]] = [("fast", fast_cfg)]
+        if base_cfg and _cfg_identity(fast_cfg) != _cfg_identity(base_cfg):
+            attempts.append(("main", base_cfg))
+        return attempts
+
+    if model_override and base_cfg:
+        fast_cfg = dict(base_cfg)
+        base_model = str(base_cfg.get("model") or "").strip()
+        if _is_subscription_bridge(base_cfg) and "/" not in model_override and "/" in base_model:
+            backend = base_model.partition("/")[0]
+            fast_cfg["model"] = f"{backend}/{model_override}"
+        else:
+            fast_cfg["model"] = model_override
+        if _cfg_identity(fast_cfg) != _cfg_identity(base_cfg):
+            return [("fast", fast_cfg), ("main", base_cfg)]
+        return [("main", base_cfg)]
+
+    return [("main", base_cfg)] if base_cfg else []
+
+
+def _invoke_single_triage_call(
+    sys_prompt: str,
+    user_prompt: str,
+    *,
+    cfg: dict[str, Any] | None,
+    timeout_s: float,
+    runner: Callable[[str], str] | None = None,
+) -> tuple[dict[str, str] | None, str]:
+    """Run one bounded zero-tool side-channel call and return `(parsed, failure_kind)`."""
+    eff_timeout_s = max(0.05, float(timeout_s))
+    is_bridge = bool(runner is None and cfg is not None and _is_subscription_bridge(cfg))
     acquired_bridge = False
-    if runner is None and is_bridge:
+    if is_bridge:
         if not _BRIDGE_TRIAGE_SEM.acquire(blocking=False):
-            _log_triage_failure("bridge_busy", cfg=base_cfg)
-            return None
+            _log_triage_failure("bridge_busy", cfg=cfg)
+            return None, "bridge_busy"
         acquired_bridge = True
 
     done = threading.Event()
@@ -983,11 +1739,11 @@ def classify_and_maybe_reply(
             if runner is not None:
                 result_box[0] = str(runner(user_prompt) or "")
                 return
-            assert base_cfg is not None
+            assert cfg is not None
             with tempfile.TemporaryDirectory(prefix="ray-triage-") as td:
                 h = Path(td) / "triage"
                 h.mkdir()
-                triage_cfg = _build_triage_agent_cfg(base_cfg, td, timeout_s=eff_timeout_s)
+                triage_cfg = _build_triage_agent_cfg(cfg, td, timeout_s=eff_timeout_s)
                 (h / "config.json").write_text(json.dumps(triage_cfg), encoding="utf-8")
                 (h / "prompt.md").write_text(sys_prompt, encoding="utf-8", newline="\n")
                 agent = _TriageAgent(h)
@@ -1018,23 +1774,165 @@ def classify_and_maybe_reply(
 
     worker = threading.Thread(target=_run, name="ray-triage-call", daemon=True)
     worker.start()
-    if not done.wait(timeout=max(0.05, eff_timeout_s)):
+    if not done.wait(timeout=eff_timeout_s):
         timed_out.set()
         agent = agent_holder[0]
         if agent is not None:
             with contextlib.suppress(Exception):
                 agent.cancel()
-        _log_triage_failure("timeout", cfg=base_cfg, elapsed_ms=(time.monotonic() - t0) * 1000.0)
-        return None
+        _log_triage_failure("timeout", cfg=cfg, elapsed_ms=(time.monotonic() - t0) * 1000.0)
+        return None, "timeout"
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     if result_box[0] is None:
-        _log_triage_failure("provider_error", cfg=base_cfg, detail=err_box[0], elapsed_ms=elapsed_ms)
-        return None
+        _log_triage_failure("provider_error", cfg=cfg, detail=err_box[0], elapsed_ms=elapsed_ms)
+        return None, "provider_error"
     parsed = _parse_triage_json(result_box[0])
     if parsed is None and reasoning_box[0]:
         parsed = _parse_triage_json(reasoning_box[0])
     if parsed is None:
         kind = "empty_reply" if not (result_box[0].strip() or reasoning_box[0].strip()) else "parse_failed"
-        _log_triage_failure(kind, cfg=base_cfg, elapsed_ms=elapsed_ms)
+        _log_triage_failure(kind, cfg=cfg, elapsed_ms=elapsed_ms)
+        return None, kind
+    return parsed, ""
+
+
+def classify_and_maybe_reply(
+    controller: Any,
+    incoming_text: str,
+    *,
+    active_turn_text: str = "",
+    active_tool_count: int = 0,
+    active_recent_steps: list[str] | None = None,
+    recalled_context: str = "",
+    active_doing: dict[str, Any] | None = None,
+    active_reasoning: str = "",
+    elapsed_s: float = 0.0,
+    recent_side_exchanges: list[dict[str, str]] | None = None,
+    retrying: bool = False,
+    is_peer_bot: bool = False,
+    timeout_s: float | None = None,
+    runner: Callable[[str], str] | None = None,
+    active_workers: list[dict[str, Any]] | None = None,
+    persona_cue: str = "",
+    recent_conversation: list[dict[str, str]] | None = None,
+    triage_config: dict[str, Any] | None = None,
+) -> dict[str, str] | None:
+    """Classify a busy-turn inbound message across 6 routes with optional fast-track fallback."""
+    prev_reply = ""
+    if recent_side_exchanges:
+        prev_reply = str((recent_side_exchanges[-1] or {}).get("reply") or "")
+    if not prev_reply:
+        prev_reply = _extract_last_assistant_reply(recent_conversation)
+
+    # Deterministic human fast paths avoid LLM latency and failure risk.
+    if runner is None and not is_peer_bot:
+        if is_natural_interrupt_request(incoming_text):
+            return {
+                "route": "interrupt",
+                "ack": default_interrupt_ack(
+                    incoming_text,
+                    previous_reply=prev_reply,
+                    active_turn_text=active_turn_text,
+                ),
+                "reply": "",
+            }
+        if is_pure_status_query(incoming_text):
+            return {
+                "route": "quick_reply",
+                "ack": "",
+                "reply": build_live_status_reply(
+                    incoming_text,
+                    active_turn_text=active_turn_text,
+                    active_doing=active_doing,
+                    active_tool_count=active_tool_count,
+                    active_recent_steps=active_recent_steps,
+                    active_reasoning=active_reasoning,
+                    elapsed_s=elapsed_s,
+                    retrying=retrying,
+                    previous_reply=prev_reply,
+                    active_workers=active_workers,
+                    persona_cue=persona_cue,
+                    recent_conversation=recent_conversation,
+                    triage_config=triage_config,
+                    is_peer_bot=False,
+                ),
+            }
+
+    sys_prompt, user_prompt = _build_triage_prompts(
+        incoming_text,
+        active_turn_text=active_turn_text,
+        active_tool_count=active_tool_count,
+        active_recent_steps=active_recent_steps,
+        recalled_context=recalled_context,
+        active_doing=active_doing,
+        active_reasoning=active_reasoning,
+        elapsed_s=elapsed_s,
+        recent_side_exchanges=recent_side_exchanges,
+        active_workers=active_workers,
+        persona_cue=persona_cue,
+        recent_conversation=recent_conversation,
+        is_peer_bot=is_peer_bot,
+    )
+
+    eff_triage_cfg = _normalize_triage_config(triage_config) if triage_config is not None else load_triage_config()
+    if timeout_s is not None:
+        total_budget_s = max(0.05, float(timeout_s))
+    else:
+        total_budget_s = float(eff_triage_cfg["timeout_s"])
+
+    if runner is not None:
+        parsed, _kind = _invoke_single_triage_call(
+            sys_prompt,
+            user_prompt,
+            cfg=None,
+            timeout_s=total_budget_s,
+            runner=runner,
+        )
+        if parsed is None:
+            return None
+        return _finalize_triage_decision(
+            parsed,
+            incoming_text,
+            active_workers=active_workers,
+            active_turn_text=active_turn_text,
+            previous_reply=prev_reply,
+            is_peer_bot=is_peer_bot,
+        )
+
+    attempts = _resolve_triage_attempts(controller, eff_triage_cfg)
+    if not attempts:
+        _log_triage_failure("missing_config")
         return None
-    return parsed
+
+    started = time.monotonic()
+    for idx, (label, cfg) in enumerate(attempts):
+        is_last = idx == len(attempts) - 1
+        remaining = max(0.05, total_budget_s - (time.monotonic() - started))
+        if not is_last:
+            share = 0.5 if total_budget_s < 5.0 else 0.6
+            call_budget = max(0.05, total_budget_s * share)
+        else:
+            call_budget = remaining
+        parsed, kind = _invoke_single_triage_call(
+            sys_prompt,
+            user_prompt,
+            cfg=cfg,
+            timeout_s=call_budget,
+        )
+        if parsed is not None:
+            return _finalize_triage_decision(
+                parsed,
+                incoming_text,
+                active_workers=active_workers,
+                active_turn_text=active_turn_text,
+                previous_reply=prev_reply,
+                is_peer_bot=is_peer_bot,
+            )
+        if not is_last:
+            _log_triage_failure(
+                "fast_fallback",
+                cfg=cfg,
+                detail=f"{label} failed ({kind}); retrying main model",
+                elapsed_ms=(time.monotonic() - started) * 1000.0,
+            )
+    return None
