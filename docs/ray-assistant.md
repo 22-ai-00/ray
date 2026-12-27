@@ -139,6 +139,29 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Humanized & Restrained Long-Task Proactive Check-Ins (`v0.2.30`)
+
+- **Restrained default & widened bounds**: raises default `proactive_checkin_s` from `45s` to `180s` (3 minutes)
+  and widens accepted configuration bounds (`assistant.json["triage"]`, `FREEHAND_PROACTIVE_CHECKIN_S`,
+  `/triage checkin <15-1800|off>`, and `home.py` triage helpers) to `15–1800s` (up to 30 minutes; `0`/`off`
+  disables).
+- **Single check-in for normal turns & side-interaction suppression**: check-in #1 fires once `elapsed_s >= threshold`
+  so a steadily progressing 3.5-minute turn emits at most 1 brief update; check-in #2 (hard cap = 2 per turn) fires
+  only after a long cooldown (`>= max(360s, 2 * threshold)`) on genuinely retrying, stalled
+  (`step_elapsed_s >= max(180s, threshold)`), or very long (`elapsed_s >= max(600s, 3 * threshold)`) turns.
+  Recent human side-channel messages, replies, or slash commands within `threshold` seconds suppress check-ins, and
+  async check-ins re-verify that the turn is still active before sending.
+- **Async fast-model phrasing with strict post-filtering**: `_DeliveryStream` runs
+  `triage.generate_proactive_checkin_message()` asynchronously (timeout `<= min(triage_timeout_s, 8s)`, honoring
+  `SELF.md` persona cue and matching user language `zh`/`en`) to produce one short, everyday sentence. Post-filtering
+  strips `<think>` blocks, markdown fences, and outer quotes while rejecting empty, oversized (`>160` chars),
+  wrong-language, secret-like, robotic-boilerplate, verbatim prompt-echo, or raw/truncated English tool-snippet
+  outputs.
+- **Clean deterministic fallback & live status audit**: `build_proactive_checkin_message()` (with `checkin_index`)
+  returns concise, natural `zh`/`en` copy differing across retrying, first, and second/stalled check-ins with zero
+  prompt, tool, or exact-timer parroting; `build_live_status_reply()` likewise avoids echoing raw `active_turn_text`
+  or mechanical step counters while keeping live step details and active worker board intact.
+
 ### Wheel-First GitHub Release Upgrades & SHA-256 Verification (`v0.2.29`)
 
 - **Wheel-first `ray update` without `git` or PyPI fallback**: `ray update` now resolves the target GitHub
