@@ -9,6 +9,7 @@ import contextlib
 import datetime as _dt
 import fnmatch
 import json
+import math
 import os
 import platform
 import re
@@ -56,6 +57,10 @@ DEFAULT_SELF_MD = """# SELF — Ray (文鳐)
    （不说教、不凑字数）。把每次实践沉淀为可复用的心智模型、主题关联与趁手工具，让主人与 Ray 同步成长。
 7. **安全自升级规范**：升级 Ray 自身时**一律执行 `ray update`**（严禁手拼裸 `uv tool install` 命令安装仓库），
    升级后核验 `ray gateway status` 显示已启用通道为 `connected`。
+8. **轻脑常驻、重活下沉后台**：快问快答与 1–2 步轻活直接在主对话秒回；长耗时、多步阻塞型任务
+   （如批量数据入库、爬取、大范围代码重构、长报告调研）优先打包简洁上下文简报，通过 `ray worker spawn`
+   交给后台 worker 执行，让主对话始终轻盈在线、随时自然交流、拒绝客服模板腔；办完事可顺口补一句
+   关键风险、更优路径或延展视角（不说教、不冗余）。
 """
 
 DEFAULT_SELF_MD_EN = """# SELF — Ray (文鳐)
@@ -92,6 +97,11 @@ and toolbox.
 7. **Safe Self-Upgrade Discipline**: when upgrading Ray itself, **always run `ray update`** (never hand-craft
    a bare `uv tool install` command against the repo), and verify `ray gateway status` reports enabled
    channels as `connected` afterwards.
+8. **Stay Light in Foreground, Offload Heavy Work**: answer quick questions and 1-2 step tasks directly in
+   the main chat. For slow, multi-step blocking jobs (batch data ingestion, scraping, broad refactors, long
+   research reports), pack a concise context brief and delegate via `ray worker spawn` so the main chat stays
+   responsive and natural without canned boilerplate; once done, add a brief note on key risks, better paths,
+   or wider perspective when useful (never preachy).
 """
 
 DEFAULT_MAP_MD = """# MAP — 统一心智地图与事项关联
@@ -2447,6 +2457,130 @@ def set_quiet_mode(
             "active": float(data["quiet_until"]) > ts,
             "quiet_until_iso": _iso_utc(data["quiet_until"]) if data["quiet_until"] > 0 else "",
         }
+
+
+DEFAULT_TRIAGE_TIMEOUT_S = 12.0
+MIN_TRIAGE_TIMEOUT_S = 3.0
+MAX_TRIAGE_TIMEOUT_S = 45.0
+DEFAULT_PROACTIVE_CHECKIN_S = 45.0
+MIN_PROACTIVE_CHECKIN_S = 15.0
+MAX_PROACTIVE_CHECKIN_S = 600.0
+_TRIAGE_OFF_TOKENS = frozenset({"off", "false", "disabled", "none"})
+
+
+def _parse_triage_timeout(raw: Any, *, strict: bool = False) -> float:
+    if isinstance(raw, bool):
+        if strict:
+            raise ValueError("Invalid triage timeout_s: expected a number.")
+        return DEFAULT_TRIAGE_TIMEOUT_S
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        if strict:
+            raise ValueError("Invalid triage timeout_s: expected a number.") from None
+        return DEFAULT_TRIAGE_TIMEOUT_S
+    if not math.isfinite(val):
+        if strict:
+            raise ValueError("Invalid triage timeout_s: expected a finite number.")
+        return DEFAULT_TRIAGE_TIMEOUT_S
+    return max(MIN_TRIAGE_TIMEOUT_S, min(MAX_TRIAGE_TIMEOUT_S, val))
+
+
+def _parse_proactive_checkin(raw: Any, *, strict: bool = False) -> float:
+    if raw is False:
+        return 0.0
+    if raw is True:
+        if strict:
+            raise ValueError("Invalid triage proactive_checkin_s: expected a number or false.")
+        return DEFAULT_PROACTIVE_CHECKIN_S
+    if isinstance(raw, str) and raw.strip().lower() in _TRIAGE_OFF_TOKENS:
+        return 0.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        if strict:
+            raise ValueError("Invalid triage proactive_checkin_s: expected a number or 0.") from None
+        return DEFAULT_PROACTIVE_CHECKIN_S
+    if not math.isfinite(val):
+        if strict:
+            raise ValueError("Invalid triage proactive_checkin_s: expected a finite number.")
+        return DEFAULT_PROACTIVE_CHECKIN_S
+    if val <= 0.0:
+        return 0.0
+    return max(MIN_PROACTIVE_CHECKIN_S, min(MAX_PROACTIVE_CHECKIN_S, val))
+
+
+def _normalize_triage_settings(raw: Any) -> dict[str, Any]:
+    cfg = raw if isinstance(raw, dict) else {}
+    raw_profile = cfg.get("profile")
+    raw_model = cfg.get("model")
+    profile = raw_profile.strip() if isinstance(raw_profile, str) else ""
+    model = raw_model.strip() if isinstance(raw_model, str) else ""
+    if "timeout_s" in cfg and cfg.get("timeout_s") is not None:
+        timeout_s = _parse_triage_timeout(cfg.get("timeout_s"), strict=False)
+    else:
+        timeout_s = DEFAULT_TRIAGE_TIMEOUT_S
+    if "proactive_checkin_s" in cfg and cfg.get("proactive_checkin_s") is not None:
+        checkin_s = _parse_proactive_checkin(cfg.get("proactive_checkin_s"), strict=False)
+    else:
+        checkin_s = DEFAULT_PROACTIVE_CHECKIN_S
+    return {
+        "profile": profile,
+        "model": model,
+        "timeout_s": timeout_s,
+        "proactive_checkin_s": checkin_s,
+    }
+
+
+def read_triage_settings(home_root: Path | None = None) -> dict[str, Any]:
+    """Strictly read-only lookup of normalized triage settings in assistant.json['triage']."""
+    root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
+    data = _read_json(root / "assistant.json")
+    return _normalize_triage_settings(data.get("triage"))
+
+
+def update_triage_settings(updates: dict[str, Any], home_root: Path | None = None) -> dict[str, Any]:
+    """Atomically update assistant.json['triage'] without dropping unrelated assistant settings."""
+    if not isinstance(updates, dict):
+        raise ValueError("Triage updates must be a mapping.")
+    root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
+    target = root / "assistant.json"
+    with _LOCK:
+        data = _read_json(target)
+        raw = data.get("triage")
+        cur = dict(raw) if isinstance(raw, dict) else {}
+        for key in ("profile", "model"):
+            if key in updates:
+                val = updates[key]
+                if val is None:
+                    cur.pop(key, None)
+                elif isinstance(val, bool):
+                    raise ValueError(f"Invalid triage {key!r}: expected string or None.")
+                else:
+                    clean = str(val).strip()
+                    if clean:
+                        cur[key] = clean
+                    else:
+                        cur.pop(key, None)
+        if "timeout_s" in updates:
+            val = updates["timeout_s"]
+            if val is None or (isinstance(val, str) and not val.strip()):
+                cur.pop("timeout_s", None)
+            else:
+                cur["timeout_s"] = _parse_triage_timeout(val, strict=True)
+        if "proactive_checkin_s" in updates:
+            val = updates["proactive_checkin_s"]
+            if val is None or (isinstance(val, str) and not val.strip()):
+                cur.pop("proactive_checkin_s", None)
+            else:
+                cur["proactive_checkin_s"] = _parse_proactive_checkin(val, strict=True)
+        if cur:
+            data["triage"] = cur
+        else:
+            data.pop("triage", None)
+        data["updated"] = time.time()
+        atomic_write_json(target, data, mode=0o600)
+        return _normalize_triage_settings(cur)
 
 
 def assistant_info(hub: Any = None) -> dict[str, Any]:

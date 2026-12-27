@@ -69,6 +69,75 @@ def _clean_active_turn_text(text: str, limit: int = 400) -> str:
     return _clip_note(cleaned, limit)
 
 
+_SIDE_EXCHANGE_HEADER = (
+    "[harness] [Side Q&A handled while busy] "
+    "以下侧通道对话已在上一轮执行期间实时答复给用户，仅用于维持主脑连续记忆；"
+    "除非仍有未决事项或用户明确要求展开，否则不要在主回复里重复回答。"
+    " (Already answered live while busy; memory-only context — do not repeat or re-answer "
+    "unless unresolved or explicitly asked to expand.)"
+)
+_SIDE_NOTE_PREFIXES = ("[harness]", "[Side Q&A handled while busy]", "<rolling-epoch-handoff")
+_ACTIVITY_EVENT_TYPES = frozenset({
+    "model_call",
+    "reasoning",
+    "thinking",
+    "thinking_delta",
+    "thought",
+    "text",
+    "tool_start",
+    "tool_output",
+    "tool_end",
+    "retry",
+    "retry_end",
+    "compaction_start",
+    "compaction",
+    "transport_fallback",
+})
+
+
+def _clip_dialog_text(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if limit == 1:
+        redacted = asst_providers.redact_error_text(text, limit=max(len(str(text or "")), 200))
+        return redacted[:1]
+    return asst_providers.redact_error_text(text, limit=limit)
+
+
+def _extract_dialog_entry(item: Any) -> tuple[str, str] | None:
+    if not isinstance(item, dict):
+        return None
+    role = item.get("role")
+    if role not in ("user", "assistant"):
+        return None
+    if item.get("type") in ("reasoning", "function_call", "function_call_output"):
+        return None
+    content = item.get("content")
+    if isinstance(content, str):
+        raw = content
+    elif isinstance(content, list):
+        parts = [
+            block["text"]
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") in ("text", "input_text", "output_text")
+            and isinstance(block.get("text"), str)
+        ]
+        raw = "".join(parts)
+    else:
+        return None
+    if not raw.strip():
+        return None
+    if role == "user":
+        cleaned = export.user_text(raw)
+        cleaned = assistant_recall.strip_recalled_memory(cleaned)
+        cleaned = _LEADING_CHANNEL_TAG_RE.sub("", cleaned.lstrip()).strip()
+        if not cleaned or cleaned.startswith(_SIDE_NOTE_PREFIXES):
+            return None
+        return ("user", cleaned)
+    return ("assistant", raw.strip())
+
+
 def _failover_retry_budget_s() -> float:
     raw = os.environ.get("FREEHAND_FAILOVER_RETRY_BUDGET_S", "").strip()
     if raw:
@@ -452,6 +521,9 @@ class Controller:
         self.buffer: deque[dict[str, Any]] = deque(maxlen=500)   # recent events for SSE Last-Event-ID replay
         self.titling = False
         self.asked_at = 0.0                               # when the person last sent a message that started a turn
+        self.last_activity_at: float = 0.0
+        self.current_tool_name: str = ""
+        self.current_tool_started_at: float = 0.0
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
         self._reply_start = 0                             # journal offset before the current call
         # Another Freehand process (the terminal, a second server) may run a turn of this session: it holds the
@@ -484,6 +556,9 @@ class Controller:
                 pass  # An optional inbox marker must not make an otherwise completed turn fail.
         with self.lock:
             kind = event.get("type")
+            now_ev = time.time() if kind in _ACTIVITY_EVENT_TYPES else 0.0
+            if now_ev:
+                self.last_activity_at = now_ev
             if kind == "retry":
                 self.retry = dict(event)
             elif kind in ("model_call", "text", "reasoning", "tool_start", "retry_end", "turn_end",
@@ -507,6 +582,8 @@ class Controller:
                     cmd = str(args.get("command") or "")
                     raw_step = next((ln.strip() for ln in cmd.splitlines() if ln.strip()), "")
                 tool_name = str(event.get("name") or "tool")
+                self.current_tool_name = tool_name
+                self.current_tool_started_at = now_ev or time.time()
                 if not raw_step:
                     raw_step = tool_name
                 elif tool_name != "bash" and raw_step != tool_name:
@@ -514,8 +591,10 @@ class Controller:
                 self.active_recent_steps.append(_clip_note(raw_step, 90))
                 if len(self.active_recent_steps) > 5:
                     del self.active_recent_steps[:-5]
-            elif kind == "tool_end" and self.active_recent_steps:
-                if not self.active_recent_steps[-1].endswith("]"):
+            elif kind == "tool_end":
+                self.current_tool_name = ""
+                self.current_tool_started_at = 0.0
+                if self.active_recent_steps and not self.active_recent_steps[-1].endswith("]"):
                     ok = event.get("ok", True) is not False
                     st = str(event.get("status") or "").strip()
                     tag = st or ("ok" if ok else "error")
@@ -537,12 +616,15 @@ class Controller:
                             if red:
                                 tag = f"{tag}: {red}"
                     self.active_recent_steps[-1] = _clip_note(f"{self.active_recent_steps[-1]} [{tag}]", 120)
+            if kind in ("turn_end", "interrupt"):
+                self.current_tool_name = ""
+                self.current_tool_started_at = 0.0
             if kind == "transport_fallback":
                 self.transport_notice = dict(event)
             elif kind in ("model_call", "turn_end"):
                 self.transport_notice = None
             if kind == "text":                        # with its number, for a page that opens between two of them
-                self._said += event["delta"]
+                self._said += str(event.get("delta") or "")
             elif kind == "turn_end":
                 self._said = ""
             self.seq += 1
@@ -978,10 +1060,7 @@ class Controller:
             )
         except Exception:  # noqa: BLE001
             pass
-        note = (
-            f"[Side Q&A handled while busy] User: {_clip_note(clean_user, 160)} -> "
-            f"Ray: {_clip_note(clean_reply, 220)}"
-        )
+        note = f"- User: {_clip_note(clean_user, 160)} -> Ray: {_clip_note(clean_reply, 220)}"
         with self.lock:
             self._pending_side_notes.append(note)
             self.recent_side_exchanges.append({
@@ -1006,6 +1085,75 @@ class Controller:
                 "asked_at": float(self.asked_at or 0.0),
             }
 
+    def recent_conversation_snapshot(
+        self,
+        max_turns: int = 3,
+        max_chars_per_msg: int = 240,
+    ) -> list[dict[str, str]]:
+        """Return a thread-safe, read-only snapshot of the most recent user/assistant turns."""
+        try:
+            n_turns = int(max_turns)
+            max_chars = int(max_chars_per_msg)
+            if n_turns <= 0 or max_chars <= 0:
+                return []
+            with self.lock:
+                items_ref = getattr(getattr(self, "agent", None), "items", None)
+                raw_items = list(items_ref) if isinstance(items_ref, (list, tuple)) else []
+            collapsed: list[tuple[str, str]] = []
+            for item in raw_items:
+                entry = _extract_dialog_entry(item)
+                if entry is None:
+                    continue
+                role, text = entry
+                if role == "assistant" and collapsed and collapsed[-1][0] == "assistant":
+                    collapsed[-1] = entry
+                else:
+                    collapsed.append(entry)
+            turns: list[list[tuple[str, str]]] = []
+            current: list[tuple[str, str]] = []
+            for role, text in collapsed:
+                if role == "user" and current:
+                    turns.append(current)
+                    current = []
+                current.append((role, text))
+            if current:
+                turns.append(current)
+            out: list[dict[str, str]] = []
+            for turn in turns[-n_turns:]:
+                for role, text in turn:
+                    clipped = _clip_dialog_text(text, max_chars)
+                    if clipped:
+                        out.append({"role": role, "text": clipped})
+            return out
+        except Exception:  # noqa: BLE001
+            return []
+
+    def long_running_snapshot(self) -> dict[str, Any]:
+        """Return a thread-safe, read-only telemetry snapshot for long-running turn monitoring."""
+        with self.lock:
+            now = time.time()
+            busy = bool(self.busy)
+            asked_at = float(self.asked_at or 0.0)
+            last_activity = float(self.last_activity_at or 0.0)
+            tool_started = float(self.current_tool_started_at or 0.0)
+            elapsed_s = round(max(0.0, now - asked_at), 3) if (busy and asked_at > 0.0) else 0.0
+            step_elapsed_s = round(max(0.0, now - tool_started), 3) if tool_started > 0.0 else 0.0
+            activity_ref = last_activity if last_activity > 0.0 else (asked_at if busy else 0.0)
+            idle_s = round(max(0.0, now - activity_ref), 3) if activity_ref > 0.0 else 0.0
+            return {
+                "busy": busy,
+                "elapsed_s": elapsed_s,
+                "step_elapsed_s": step_elapsed_s,
+                "idle_s": idle_s,
+                "tool_name": str(self.current_tool_name or ""),
+                "doing": dict(self.doing) if isinstance(self.doing, dict) else None,
+                "retrying": bool(self.retry),
+                "tool_count": int(self.active_tool_count or 0),
+                "recent_steps": list(self.active_recent_steps),
+                "active_turn_text": str(self.active_turn_text or ""),
+                "reasoning_summary": _clip_note(self.active_reasoning_summary, 300),
+            }
+
     def _flush_pending_side_notes(self) -> None:
         """Append queued side-exchange notes strictly between turns to preserve prompt caching."""
         with self.lock:
@@ -1018,8 +1166,9 @@ class Controller:
         if not callable(append_fn):
             return
         try:
-            for note in notes:
-                append_fn(note)
+            lines = [n if n.startswith("- ") else f"- {n}" for n in notes]
+            wrapped = _SIDE_EXCHANGE_HEADER + "\n" + "\n".join(lines)
+            append_fn(wrapped)
             save_tx = getattr(agent, "save_transcript", None)
             if callable(save_tx):
                 save_tx()
@@ -1142,7 +1291,11 @@ class Controller:
             self.active_reasoning_summary = ""
             self._reasoning_turn_fresh = True
             self.recent_side_exchanges.clear()
-            self.asked_at = time.time()
+            now = time.time()
+            self.asked_at = now
+            self.last_activity_at = now
+            self.current_tool_name = ""
+            self.current_tool_started_at = 0.0
         self.emit({"type": "user", "text": text, "images": len(images or []), "n": self.asked_count(),
                    **({"source": source} if source else {}),
                    **({"origin": dict(clean_origin)} if clean_origin else {})})
@@ -1236,6 +1389,11 @@ class Controller:
                         parts = [image_part(data) for _, data in images]
                         parts = [p for p in parts if p]
                     if message:
+                        now = time.time()
+                        self.asked_at = now
+                        self.last_activity_at = now
+                        self.current_tool_name = ""
+                        self.current_tool_started_at = 0.0
                         entry = self.forget_waiting(message, mode)
                         cur_origin = _sanitize_origin(self._turn_origin)
                         self.emit({"type": "user", "text": message, "images": len(images),
@@ -1268,6 +1426,9 @@ class Controller:
         self.active_reasoning_summary = ""
         self._reasoning_turn_fresh = True
         self.recent_side_exchanges.clear()
+        self.last_activity_at = 0.0
+        self.current_tool_name = ""
+        self.current_tool_started_at = 0.0
         if self.deferred:
             # A failed turn must not silently discard the follow-ups it never started.
             self.emit({"type": "returned", "texts": [text for text, _ in self.deferred],
@@ -1318,6 +1479,9 @@ class Controller:
             self.active_reasoning_summary = ""
             self._reasoning_turn_fresh = True
             self.recent_side_exchanges.clear()
+            self.last_activity_at = time.time()
+            self.current_tool_name = ""
+            self.current_tool_started_at = 0.0
             turn_source = self._turn_source
             turn_origin = _sanitize_origin(self._turn_origin)
         # Run rolling epoch check before checkpoint_async so rollover never contends on the snapshot lock.
