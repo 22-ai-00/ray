@@ -442,7 +442,7 @@ wheels = [
 
 [[package]]
 name = "freehand-ai"
-version = "0.2.26"
+version = "0.2.27"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },

@@ -139,6 +139,28 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Natural Busy-Turn Conversation, Status Fast Path & Anti-Missteer Guard (`v0.2.27`)
+
+- **Zero-latency status fast path**: pure status/progress questions (e.g., `你在干什么`, `进展怎么样`, `到哪一步了`,
+  `what are you doing?`) bypass side-channel LLM latency/failure risk and answer immediately from real-time
+  progress (`doing`, active tool steps, elapsed duration, and retrying state) via `quick_reply` — never folded
+  into the running task or CoT `steered_note`.
+- **Enriched side-channel context**: `Controller.busy_context_snapshot()` and `_DeliveryStream` now feed
+  elapsed duration, current phase/`doing`, reasoning summary, tool completion status tags, and recent
+  `side_exchange` history into `triage.classify_and_maybe_reply()` so follow-up turns stay coherent.
+- **Reasoning-resilient parsing, redacted logs & bounded bridge timeouts**: `_parse_triage_json()` strips
+  `<think>` blocks, skips unrelated braces in prose/fenced JSON, accepts the `answer_now` alias, and falls
+  back to `reasoning_content`; failures emit redacted category warnings without logging secrets or user text.
+  `sub_bridge` now honors bounded per-request `freehand_bridge.timeout_s`, and `_BRIDGE_TRIAGE_SEM` caps
+  concurrent subscription-bridge triage calls.
+- **Post-LLM guard & smart fallback (no blind `steer`)**: a post-LLM guard blocks misclassified `steer`
+  decisions on status inquiries and meta-complaints (`我问你在干什么，你给我加到任务里干啥？`). When triage
+  fails, times out, or returns unparseable output, status/meta messages route to `quick_reply`, questions
+  route to `defer`, and only explicit non-question short directives fall back to `steer`.
+- **Serialized triage, anti-repetition & PR #17 isolation**: per-chat triage locks serialize rapid busy
+  messages, bilingual acks avoid verbatim repetition, `steered_note` is written strictly on `steer`, and
+  allowlisted peer bots retain `[Peer bot @mention | <who>]` framing with `defer`/`queue` fallback.
+
 ### Worker Auto-Commit, Window-Aware Rolling & RSI Turn Budget (`v0.2.26`)
 
 - **Worker completion assistant-home auto-commit (PR #18)**: `WorkerManager` now commits an assistant-home Git
