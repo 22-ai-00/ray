@@ -2140,10 +2140,14 @@ def cmd_auth(args: argparse.Namespace) -> int:
 
 def cmd_model(args: argparse.Namespace) -> int:
     """Hermes-style interactive or non-interactive model and subscription engine selector."""
-    from freehand.assistant import auth_wizard
+    from freehand.assistant import auth_wizard, i18n
 
     as_json = bool(getattr(args, "json", False))
     raw_ctx_window = getattr(args, "context_window", None)
+    raw_triage_model = getattr(args, "triage_model", None)
+    clear_triage = bool(getattr(args, "clear_triage_model", False))
+    has_triage_flag = (raw_triage_model is not None) or clear_triage
+
     non_interactive = bool(
         str(getattr(args, "provider", "") or "").strip()
         or str(getattr(args, "protocol", "") or "").strip()
@@ -2152,6 +2156,98 @@ def cmd_model(args: argparse.Namespace) -> int:
         or str(getattr(args, "model", "") or "").strip()
         or (raw_ctx_window is not None and str(raw_ctx_window).strip() != "")
     )
+    has_main_flags = non_interactive or bool(
+        getattr(args, "list", False)
+        or str(getattr(args, "effort", "") or "").strip()
+        or str(getattr(args, "engine", "") or "").strip()
+        or str(getattr(args, "profile", "") or "").strip()
+    )
+
+    def _emit_triage_error(msg_text: str) -> int:
+        if as_json:
+            print(json.dumps({"ok": False, "error": msg_text}, indent=2, ensure_ascii=False))
+        else:
+            print(msg_text, file=sys.stderr)
+        return 1
+
+    def _format_triage_confirmation(
+        *,
+        cleared: bool,
+        triage_cfg: dict[str, Any],
+        res_t: dict[str, Any] | None = None,
+    ) -> str:
+        if cleared:
+            msg_out = i18n.tr(
+                "已清除快轨分流模型覆盖，恢复跟随主模型（免重启立即生效）。",
+                "Cleared triage model override; triage now follows the main model (applies immediately).",
+            )
+        elif res_t and res_t.get("kind") == "profile":
+            pm = str(res_t.get("profile_model") or "")
+            pm_zh = f"（model={pm}）" if pm else ""
+            pm_en = f" (model={pm})" if pm else ""
+            msg_out = i18n.tr(
+                f"快轨分流已绑定至 profile `{res_t['profile']}`{pm_zh}（免重启立即生效）。",
+                f"Triage bound to profile `{res_t['profile']}`{pm_en} (applies immediately).",
+            )
+        else:
+            model_val = str((res_t or {}).get("model") or triage_cfg.get("model") or "")
+            msg_out = i18n.tr(
+                f"快轨分流模型已设为 `{model_val}`（已清空 profile 绑定，免重启立即生效）。",
+                f"Triage model override set to `{model_val}` (cleared profile binding; applies immediately).",
+            )
+        active_env = [
+            name for name in (triage_cfg.get("env_overrides") or [])
+            if name in ("FREEHAND_TRIAGE_PROFILE", "FREEHAND_TRIAGE_MODEL")
+        ]
+        if active_env:
+            joined = ", ".join(active_env)
+            note = i18n.tr(
+                f"注意：当前环境变量 {joined} 优先级高于配置文件。",
+                f"Note: environment override {joined} takes precedence over the config file.",
+            )
+            return f"{msg_out}\n{note}"
+        return msg_out
+
+    if has_triage_flag:
+        from freehand.gateway import commands as gw_commands
+
+        if raw_triage_model is not None and clear_triage:
+            return _emit_triage_error(
+                i18n.tr(
+                    "不能同时传入 `--triage-model` 和 `--clear-triage-model`。",
+                    "Cannot pass `--triage-model` and `--clear-triage-model` together.",
+                )
+            )
+        if raw_triage_model is not None:
+            try:
+                gw_commands._parse_triage_model_value(raw_triage_model)
+            except ValueError:
+                return _emit_triage_error(
+                    i18n.tr(
+                        "`--triage-model` 参数无效：请提供非空且不含空格的 profile 名或模型 ID。",
+                        "Invalid `--triage-model`: provide a non-empty profile name or model ID without whitespace.",
+                    )
+                )
+        if not has_main_flags:
+            if clear_triage:
+                triage_cfg = gw_commands.clear_triage_model()
+                if as_json:
+                    print(json.dumps({"ok": True, "action": "clear", "triage": triage_cfg},
+                                     indent=2, ensure_ascii=False))
+                else:
+                    print(_format_triage_confirmation(cleared=True, triage_cfg=triage_cfg))
+                return 0
+            try:
+                res_t = gw_commands.set_triage_model(str(raw_triage_model))
+            except ValueError as exc:
+                return _emit_triage_error(str(exc))
+            if as_json:
+                print(json.dumps({"ok": True, "action": "set", "kind": res_t["kind"], "triage": res_t["triage"]},
+                                 indent=2, ensure_ascii=False))
+            else:
+                print(_format_triage_confirmation(cleared=False, triage_cfg=res_t["triage"], res_t=res_t))
+            return 0
+
     res = auth_wizard.run_model_picker(
         provider=str(getattr(args, "provider", "") or ""),
         protocol=str(getattr(args, "protocol", "") or ""),
@@ -2165,10 +2261,24 @@ def cmd_model(args: argparse.Namespace) -> int:
         refresh=bool(getattr(args, "refresh", False)),
         list_only=bool(getattr(args, "list", False)),
     )
+    triage_msg = ""
+    if has_triage_flag and res.get("ok"):
+        from freehand.gateway import commands as gw_commands
+
+        if clear_triage:
+            triage_cfg = gw_commands.clear_triage_model()
+            res["triage"] = triage_cfg
+            triage_msg = _format_triage_confirmation(cleared=True, triage_cfg=triage_cfg)
+        else:
+            res_t = gw_commands.set_triage_model(str(raw_triage_model))
+            res["triage"] = res_t["triage"]
+            triage_msg = _format_triage_confirmation(cleared=False, triage_cfg=res_t["triage"], res_t=res_t)
     if as_json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
     elif getattr(args, "list", False):
         print(auth_wizard.format_auth_status(res, use_color=sys.stdout.isatty()))
+        if triage_msg:
+            print(triage_msg)
     elif res.get("ok"):
         prof = res.get("profile") or {}
         extras: list[str] = []
@@ -2183,6 +2293,8 @@ def cmd_model(args: argparse.Namespace) -> int:
         if non_interactive:
             for warn in res.get("warnings") or []:
                 print(warn)
+        if triage_msg:
+            print(triage_msg)
     else:
         print(str(res.get("error") or "Model selection cancelled."), file=sys.stderr)
     return 0 if res.get("ok") else 1
@@ -3172,6 +3284,30 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         warnings.append(notice)
         row(None, "model_window", notice, affects_env=False)
 
+    # 6c. Non-blocking fast-track triage config summary (never flips doctor.ok or adds to issues).
+    from freehand.gateway import commands as gw_commands
+
+    triage_summary = gw_commands.get_triage_config(home_root=home_root)
+    if triage_summary["profile"] and triage_summary["model"]:
+        t_target = f"profile={triage_summary['profile']}, model={triage_summary['model']}"
+    elif triage_summary["profile"]:
+        t_target = f"profile={triage_summary['profile']}"
+    elif triage_summary["model"]:
+        t_target = f"model={triage_summary['model']}"
+    else:
+        t_target = "follow-main"
+    t_checkin = (
+        f"{triage_summary['proactive_checkin_s']:g}s"
+        if triage_summary["proactive_checkin_enabled"]
+        else "off"
+    )
+    t_env = f" [env={','.join(triage_summary['env_overrides'])}]" if triage_summary["env_overrides"] else ""
+    triage_detail = (
+        f"{t_target}, timeout={triage_summary['timeout_s']:g}s, checkin={t_checkin} "
+        f"(source={triage_summary['source']}){t_env}"
+    )
+    row(True, "triage", triage_detail, affects_env=False)
+
     # 7. Assistant home doctor
     home_doc = portable.doctor_home(home_root=home_root)
     if home_doc.get("ok"):
@@ -3308,6 +3444,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         },
         "daemon": safe_daemon,
         "gateway": gw_summary,
+        "triage": triage_summary,
         "issues": issues,
         "warnings": warnings,
         "hints": dedup_hints,
@@ -4626,6 +4763,23 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--effort", default="")
     p.add_argument("--engine", default="", choices=["", "parked-mcp", "replay"])
     p.add_argument("--profile", default="")
+    p.add_argument(
+        "--triage-model",
+        default=None,
+        metavar="PROFILE_OR_MODEL",
+        help=t(
+            "非交互设置忙时快轨分流 profile 名或模型 ID（写入 assistant.json[\"triage\"]，免重启生效）",
+            "non-interactively bind busy fast-track triage profile or model ID in assistant.json[\"triage\"]",
+        ),
+    )
+    p.add_argument(
+        "--clear-triage-model",
+        action="store_true",
+        help=t(
+            "清除忙时快轨分流模型覆盖，恢复跟随主模型",
+            "clear busy fast-track triage model override and follow the main model",
+        ),
+    )
     p.add_argument("--refresh", action="store_true",
                    help=t("跳过模型目录缓存强制刷新", "bypass model catalog TTL cache"))
     p.add_argument("--list", action="store_true",

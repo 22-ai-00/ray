@@ -1,6 +1,9 @@
 """Built-in gateway slash commands handled directly in Python before the LLM."""
 from __future__ import annotations
 
+import math
+import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +29,8 @@ HELP_TEXT_ZH = (
     "**模型与备用降级**\n"
     "- `/model [profile|profile:model|name]` — 查看或切换模型/配置（并清除冷却状态）\n"
     "- `/model fallback [set <p1> [p2 ...]|clear]` — 查看或配置自动降级备用模型链\n"
+    "- `/triage [model <profile|model>|timeout <3-45>|checkin <15-600|off>|reset]` — "
+    "查看或热更新忙时快轨分流模型、超时与长耗时主动报平安\n"
     "- `/providers` — 列出已配置的模型/订阅配置（脱敏）与备用链\n"
     "- `/auth [provider]` — 查看本机订阅 CLI 与 API Key 登录状态（脱敏）\n"
     "\n"
@@ -65,6 +70,8 @@ HELP_TEXT_EN = (
     "**Models & Automatic Fallback**\n"
     "- `/model [profile|profile:model|name]` — show or switch model/profile (clears cooldown)\n"
     "- `/model fallback [set <p1> [p2 ...]|clear]` — inspect or manage automatic fallback chain\n"
+    "- `/triage [model <profile|model>|timeout <3-45>|checkin <15-600|off>|reset]` — "
+    "inspect or live-update busy fast-track triage model, timeout, and proactive check-in\n"
     "- `/providers` — list configured provider profiles (redacted) and fallback chain\n"
     "- `/auth [provider]` — show redacted subscription CLI and API-key auth status\n"
     "\n"
@@ -139,7 +146,15 @@ HELP_CONFIG_TEXT_ZH = (
     "9. **记忆召回与闲时回味（Recall & Savoring）**\n"
     "   - 自然语言：“现在归档当前对话纪元”、“撤销上一轮记忆改动”、“看看最近 30 天成长分”\n"
     "   - 指令：`/rollover [--keep N]` · `/veto [--dry-run]` · `/learning [days]`\n"
-    "   - 参数：`assistant.json[\"savoring\"]`（`enabled`, `min_turns`=4, `idle_s`=600）"
+    "   - 参数：`assistant.json[\"savoring\"]`（`enabled`, `min_turns`=4, `idle_s`=600）\n"
+    "\n"
+    "10. **忙时快轨分流与主动报平安（Fast-Track Triage & Check-In）**\n"
+    "   - 指令：`/triage` · `/triage model <profile_or_model>` · `/triage timeout <3-45>` · "
+    "`/triage checkin <15-600|off>` · `/triage reset`（免重启即时生效）\n"
+    "   - CLI：`ray model --triage-model <profile_or_model>` · `ray model --clear-triage-model` · `ray doctor`\n"
+    "   - 参数：`assistant.json[\"triage\"]`（`profile`、`model`、`timeout_s`=12、`proactive_checkin_s`=45）；"
+    "环境变量：`FREEHAND_TRIAGE_PROFILE`、`FREEHAND_TRIAGE_MODEL`、`FREEHAND_TRIAGE_TIMEOUT_S`、"
+    "`FREEHAND_PROACTIVE_CHECKIN_S`"
 )
 
 HELP_CONFIG_TEXT_EN = (
@@ -196,7 +211,15 @@ HELP_CONFIG_TEXT_EN = (
     "9. **Recall & Savoring**\n"
     "   - Natural language: \"roll over this epoch\", \"undo the last memory edit\", \"show my 30-day scorecard\"\n"
     "   - Commands: `/rollover [--keep N]` · `/veto [--dry-run]` · `/learning [days]`\n"
-    "   - Setting: `assistant.json[\"savoring\"]` (`enabled`, `min_turns`=4, `idle_s`=600)"
+    "   - Setting: `assistant.json[\"savoring\"]` (`enabled`, `min_turns`=4, `idle_s`=600)\n"
+    "\n"
+    "10. **Fast-Track Triage & Proactive Check-In**\n"
+    "   - Commands: `/triage` · `/triage model <profile_or_model>` · `/triage timeout <3-45>` · "
+    "`/triage checkin <15-600|off>` · `/triage reset` (applies immediately without restart)\n"
+    "   - CLI: `ray model --triage-model <profile_or_model>` · `ray model --clear-triage-model` · `ray doctor`\n"
+    "   - Settings: `assistant.json[\"triage\"]` (`profile`, `model`, `timeout_s`=12, `proactive_checkin_s`=45); "
+    "env overrides: `FREEHAND_TRIAGE_PROFILE`, `FREEHAND_TRIAGE_MODEL`, `FREEHAND_TRIAGE_TIMEOUT_S`, "
+    "`FREEHAND_PROACTIVE_CHECKIN_S`"
 )
 
 HELP_TEXT = HELP_TEXT_EN
@@ -314,6 +337,418 @@ def _handle_display(rest: str) -> str:
         "卡片显示模式已设为 `verbose`（立即生效，单卡模式，结束后在回复卡片顶部保留折叠思考面板与脚注）。",
         "Display mode set to `verbose` (applies immediately; single-card mode keeps collapsed panel and footer).",
     )
+
+
+TRIAGE_DEFAULT_TIMEOUT_S = 12.0
+TRIAGE_MIN_TIMEOUT_S = 3.0
+TRIAGE_MAX_TIMEOUT_S = 45.0
+TRIAGE_DEFAULT_CHECKIN_S = 45.0
+TRIAGE_MIN_CHECKIN_S = 15.0
+TRIAGE_MAX_CHECKIN_S = 600.0
+TRIAGE_ENV_PROFILE = "FREEHAND_TRIAGE_PROFILE"
+TRIAGE_ENV_MODEL = "FREEHAND_TRIAGE_MODEL"
+TRIAGE_ENV_TIMEOUT_S = "FREEHAND_TRIAGE_TIMEOUT_S"
+TRIAGE_ENV_CHECKIN_S = "FREEHAND_PROACTIVE_CHECKIN_S"
+_TRIAGE_OFF_TOKENS = frozenset({"off", "disable", "disabled", "none", "false"})
+
+
+def _triage_home_root(home_root: Path | None = None) -> Path:
+    return Path(home_root).expanduser() if home_root is not None else assistant_home._resolve_home_path()
+
+
+def _parse_triage_model_value(raw: Any) -> str:
+    value = str(raw if raw is not None else "").strip()
+    if not value or len(value) > 200:
+        raise ValueError("Invalid triage profile or model value.")
+    if any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError("Triage profile or model value cannot contain whitespace or control characters.")
+    return value
+
+
+def _parse_triage_timeout(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw.strip()) if isinstance(raw, str) else float(raw)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(val) or not (TRIAGE_MIN_TIMEOUT_S <= val <= TRIAGE_MAX_TIMEOUT_S):
+        return None
+    return val
+
+
+def _parse_triage_checkin(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if not low:
+            return None
+        if low in _TRIAGE_OFF_TOKENS:
+            return 0.0
+        try:
+            val = float(low)
+        except ValueError:
+            return None
+    else:
+        try:
+            val = float(raw)
+        except (ValueError, TypeError):
+            return None
+    if not math.isfinite(val):
+        return None
+    if val == 0.0:
+        return 0.0
+    if TRIAGE_MIN_CHECKIN_S <= val <= TRIAGE_MAX_CHECKIN_S:
+        return val
+    return None
+
+
+def get_triage_config(*, home_root: Path | None = None) -> dict[str, Any]:
+    """Strictly read-only view of effective triage configuration (env > assistant.json > defaults)."""
+    from freehand.assistant import providers as asst_providers
+
+    raw_doc = assistant_home._read_json(_triage_home_root(home_root) / "assistant.json")
+    raw_triage = raw_doc.get("triage") if isinstance(raw_doc.get("triage"), dict) else {}
+
+    cfg_profile = str(raw_triage.get("profile") or "").strip()
+    cfg_model = str(raw_triage.get("model") or "").strip()
+    cfg_timeout = _parse_triage_timeout(raw_triage.get("timeout_s"))
+    cfg_checkin = _parse_triage_checkin(raw_triage.get("proactive_checkin_s"))
+
+    env_profile = (os.environ.get(TRIAGE_ENV_PROFILE) or "").strip()
+    env_model = (os.environ.get(TRIAGE_ENV_MODEL) or "").strip()
+    env_timeout_raw = (os.environ.get(TRIAGE_ENV_TIMEOUT_S) or "").strip()
+    env_checkin_raw = (os.environ.get(TRIAGE_ENV_CHECKIN_S) or "").strip()
+    env_timeout = _parse_triage_timeout(env_timeout_raw) if env_timeout_raw else None
+    env_checkin = _parse_triage_checkin(env_checkin_raw) if env_checkin_raw else None
+
+    env_overrides: list[str] = []
+    if env_profile:
+        env_overrides.append(TRIAGE_ENV_PROFILE)
+    if env_model:
+        env_overrides.append(TRIAGE_ENV_MODEL)
+    if env_timeout is not None:
+        env_overrides.append(TRIAGE_ENV_TIMEOUT_S)
+    if env_checkin is not None:
+        env_overrides.append(TRIAGE_ENV_CHECKIN_S)
+
+    eff_profile = env_profile or cfg_profile
+    eff_model = env_model or cfg_model
+    eff_timeout = (
+        env_timeout
+        if env_timeout is not None
+        else (cfg_timeout if cfg_timeout is not None else TRIAGE_DEFAULT_TIMEOUT_S)
+    )
+    eff_checkin = (
+        env_checkin
+        if env_checkin is not None
+        else (cfg_checkin if cfg_checkin is not None else TRIAGE_DEFAULT_CHECKIN_S)
+    )
+
+    safe_profile = asst_providers.redact_error_text(eff_profile, limit=120) if eff_profile else ""
+    safe_model = asst_providers.redact_error_text(eff_model, limit=120) if eff_model else ""
+    has_config = bool(cfg_profile or cfg_model or cfg_timeout is not None or cfg_checkin is not None)
+    source = "env" if env_overrides else ("config" if has_config else "default")
+    return {
+        "profile": safe_profile,
+        "model": safe_model,
+        "follow_main": not bool(safe_profile or safe_model),
+        "timeout_s": eff_timeout,
+        "proactive_checkin_s": eff_checkin,
+        "proactive_checkin_enabled": eff_checkin > 0.0,
+        "source": source,
+        "env_overrides": sorted(env_overrides),
+    }
+
+
+def _list_saved_profiles(*, provider_store: Any = None, home_root: Path | None = None) -> list[dict[str, Any]]:
+    from freehand.assistant import providers as asst_providers
+
+    if provider_store is not None:
+        raw_profiles = provider_store.list_profiles()
+    else:
+        raw_profiles = asst_providers.readonly_summary(home_root=home_root).get("profiles") or []
+    return [p for p in raw_profiles if isinstance(p, dict) and p.get("name")]
+
+
+def set_triage_model(
+    value: str,
+    *,
+    provider_store: Any = None,
+    home_root: Path | None = None,
+) -> dict[str, Any]:
+    """Bind triage to a saved provider profile name or direct model ID override in assistant.json (0600)."""
+    raw = _parse_triage_model_value(value)
+    profiles = _list_saved_profiles(provider_store=provider_store, home_root=home_root)
+    profile_map = {str(p["name"]).strip().lower(): p for p in profiles}
+    matched = profile_map.get(raw.lower())
+
+    target = _triage_home_root(home_root) / "assistant.json"
+    with assistant_home._LOCK:
+        data = assistant_home._read_json(target)
+        triage_obj = dict(data.get("triage")) if isinstance(data.get("triage"), dict) else {}
+        if matched is not None:
+            triage_obj["profile"] = str(matched["name"])
+            triage_obj["model"] = ""
+            kind = "profile"
+            profile_model = str(matched.get("model") or "")
+        else:
+            triage_obj["profile"] = ""
+            triage_obj["model"] = raw
+            kind = "model"
+            profile_model = ""
+        data["triage"] = triage_obj
+        data["updated"] = time.time()
+        assistant_home.atomic_write_json(target, data, mode=0o600)
+    return {
+        "kind": kind,
+        "profile": triage_obj["profile"],
+        "model": triage_obj["model"],
+        "profile_model": profile_model,
+        "triage": get_triage_config(home_root=home_root),
+    }
+
+
+def clear_triage_model(*, home_root: Path | None = None) -> dict[str, Any]:
+    """Clear saved triage profile/model overrides while preserving timeout_s and proactive_checkin_s."""
+    target = _triage_home_root(home_root) / "assistant.json"
+    with assistant_home._LOCK:
+        data = assistant_home._read_json(target)
+        triage_obj = dict(data.get("triage")) if isinstance(data.get("triage"), dict) else {}
+        triage_obj.pop("profile", None)
+        triage_obj.pop("model", None)
+        if triage_obj:
+            data["triage"] = triage_obj
+        else:
+            data.pop("triage", None)
+        data["updated"] = time.time()
+        assistant_home.atomic_write_json(target, data, mode=0o600)
+    return get_triage_config(home_root=home_root)
+
+
+def set_triage_timeout(value: Any, *, home_root: Path | None = None) -> float:
+    """Validate (3-45s) and persist assistant.json['triage']['timeout_s'] atomically (0600)."""
+    parsed = _parse_triage_timeout(value)
+    if parsed is None:
+        raise ValueError(
+            f"Invalid triage timeout {value!r}; expected {TRIAGE_MIN_TIMEOUT_S:g}-{TRIAGE_MAX_TIMEOUT_S:g} seconds."
+        )
+    target = _triage_home_root(home_root) / "assistant.json"
+    with assistant_home._LOCK:
+        data = assistant_home._read_json(target)
+        triage_obj = dict(data.get("triage")) if isinstance(data.get("triage"), dict) else {}
+        triage_obj["timeout_s"] = parsed
+        data["triage"] = triage_obj
+        data["updated"] = time.time()
+        assistant_home.atomic_write_json(target, data, mode=0o600)
+    return parsed
+
+
+def set_triage_checkin(value: Any, *, home_root: Path | None = None) -> float:
+    """Validate (0/off or 15-600s) and persist assistant.json['triage']['proactive_checkin_s'] atomically (0600)."""
+    parsed = _parse_triage_checkin(value)
+    if parsed is None:
+        raise ValueError(
+            f"Invalid proactive check-in {value!r}; expected off/0 or "
+            f"{TRIAGE_MIN_CHECKIN_S:g}-{TRIAGE_MAX_CHECKIN_S:g} seconds."
+        )
+    target = _triage_home_root(home_root) / "assistant.json"
+    with assistant_home._LOCK:
+        data = assistant_home._read_json(target)
+        triage_obj = dict(data.get("triage")) if isinstance(data.get("triage"), dict) else {}
+        triage_obj["proactive_checkin_s"] = parsed
+        data["triage"] = triage_obj
+        data["updated"] = time.time()
+        assistant_home.atomic_write_json(target, data, mode=0o600)
+    return parsed
+
+
+def reset_triage_config(*, home_root: Path | None = None) -> dict[str, Any]:
+    """Remove assistant.json['triage'] atomically so all triage settings return to defaults."""
+    target = _triage_home_root(home_root) / "assistant.json"
+    with assistant_home._LOCK:
+        data = assistant_home._read_json(target)
+        data.pop("triage", None)
+        data["updated"] = time.time()
+        assistant_home.atomic_write_json(target, data, mode=0o600)
+    return get_triage_config(home_root=home_root)
+
+
+def _triage_env_note(env_names: list[str], *, lang: str) -> str:
+    if not env_names:
+        return ""
+    joined = ", ".join(f"`{name}`" for name in env_names)
+    return i18n.tr(
+        f"注意：当前环境变量 {joined} 优先级高于配置文件，移除后将使用保存值。",
+        f"Note: environment override {joined} takes precedence over the config file until unset.",
+        lang=lang,
+    )
+
+
+def _handle_triage(manager: Any, msg: InboundMessage, rest: str) -> str:
+    lang = i18n.resolve_language()
+    t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=lang)
+    # Defense-in-depth owner-only guard even when invoked directly outside GatewayManager.
+    store_obj = getattr(manager, "store", None)
+    is_owner_fn = getattr(store_obj, "is_owner", None)
+    if getattr(msg, "is_bot", False) or (callable(is_owner_fn) and not is_owner_fn(msg.platform, msg.sender_id)):
+        return t(
+            "出于安全考虑，快轨分流配置仅限主人操作。",
+            "For security, fast-track triage configuration is owner-only.",
+        )
+
+    usage = t(
+        "用法：`/triage [model <profile_or_model>|timeout <3-45>|checkin <15-600|off>|reset]`",
+        "Usage: `/triage [model <profile_or_model>|timeout <3-45>|checkin <15-600|off>|reset]`",
+    )
+    tokens = rest.split()
+    prov_store = getattr(getattr(manager, "hub", None), "providers", None)
+    sub = tokens[0].lower() if tokens else "status"
+
+    if sub in ("status", "show") and len(tokens) <= 1:
+        cfg = get_triage_config()
+        profiles = _list_saved_profiles(provider_store=prov_store)
+        profile_map = {str(p["name"]).strip().lower(): p for p in profiles}
+        prof_name = cfg["profile"]
+        model_id = cfg["model"]
+        if prof_name and model_id:
+            matched = profile_map.get(prof_name.lower())
+            extra = t("（providers.json 中未找到）", " (not found in providers.json)") if matched is None else ""
+            model_line = t(
+                f"快轨模型：profile `{prof_name}`{extra}，模型覆盖 `{model_id}`",
+                f"Fast-track model: profile `{prof_name}`{extra}, model override `{model_id}`",
+            )
+        elif prof_name:
+            matched = profile_map.get(prof_name.lower())
+            if matched is not None:
+                pm = str(matched.get("model") or "").strip()
+                pm_tag = f"（model=`{pm}`）" if pm else ""
+                pm_tag_en = f" (model=`{pm}`)" if pm else ""
+                model_line = t(f"快轨模型：profile `{prof_name}`{pm_tag}",
+                               f"Fast-track model: profile `{prof_name}`{pm_tag_en}")
+            else:
+                model_line = t(
+                    f"快轨模型：profile `{prof_name}`（providers.json 中未找到）",
+                    f"Fast-track model: profile `{prof_name}` (not found in providers.json)",
+                )
+        elif model_id:
+            model_line = t(f"快轨模型：模型覆盖 `{model_id}`", f"Fast-track model: model override `{model_id}`")
+        else:
+            model_line = t("快轨模型：跟随主模型", "Fast-track model: following main model")
+
+        timeout_s = cfg["timeout_s"]
+        checkin_s = cfg["proactive_checkin_s"]
+        checkin_line = (
+            t(f"主动报平安：每 `{checkin_s:g}s`", f"Proactive check-in: every `{checkin_s:g}s`")
+            if checkin_s > 0.0
+            else t("主动报平安：已关闭", "Proactive check-in: off")
+        )
+        lines = [
+            model_line,
+            t(f"侧通道超时：`{timeout_s:g}s`（范围 3–45s）",
+              f"Side-channel timeout: `{timeout_s:g}s` (range 3–45s)"),
+            checkin_line,
+        ]
+        note = _triage_env_note(cfg["env_overrides"], lang=lang)
+        if note:
+            lines.append(note)
+        lines.append(usage)
+        return "\n".join(lines)
+
+    if sub == "model":
+        if len(tokens) != 2:
+            return t(
+                "用法：`/triage model <profile_or_model>`（匹配已保存 profile 则绑定 profile，否则作为模型 ID 覆盖）",
+                "Usage: `/triage model <profile_or_model>` "
+                "(binds saved profile if matched, else sets model ID override)",
+            )
+        try:
+            res = set_triage_model(tokens[1], provider_store=prov_store)
+        except ValueError:
+            return t(
+                "用法：`/triage model <profile_or_model>`（不能为空且不含空格）",
+                "Usage: `/triage model <profile_or_model>` (must be non-empty without whitespace)",
+            )
+        if res["kind"] == "profile":
+            pm = res["profile_model"]
+            pm_zh = f"（model=`{pm}`）" if pm else ""
+            pm_en = f" (model=`{pm}`)" if pm else ""
+            msg_out = t(
+                f"快轨分流已绑定至 profile `{res['profile']}`{pm_zh}（免重启立即生效）。",
+                f"Fast-track triage bound to profile `{res['profile']}`{pm_en} (applies immediately without restart).",
+            )
+        else:
+            msg_out = t(
+                f"快轨分流模型已覆盖为 `{res['model']}`（已清空 profile 绑定，免重启立即生效）。",
+                f"Fast-track triage model override set to `{res['model']}` "
+                "(cleared profile binding; applies immediately without restart).",
+            )
+        active_env = [n for n in res["triage"]["env_overrides"] if n in (TRIAGE_ENV_PROFILE, TRIAGE_ENV_MODEL)]
+        note = _triage_env_note(active_env, lang=lang)
+        return f"{msg_out}\n{note}" if note else msg_out
+
+    if sub == "timeout":
+        if len(tokens) != 2:
+            return t(
+                "用法：`/triage timeout <seconds>`（有效范围 3–45 秒）",
+                "Usage: `/triage timeout <seconds>` (valid range: 3–45 seconds)",
+            )
+        try:
+            secs = set_triage_timeout(tokens[1])
+        except ValueError:
+            return t(
+                "用法：`/triage timeout <seconds>`（请填写 3–45 之间的数字）",
+                "Usage: `/triage timeout <seconds>` (enter a number between 3 and 45)",
+            )
+        msg_out = t(
+            f"快轨侧通道超时已设为 `{secs:g}s`（免重启立即生效）。",
+            f"Fast-track side-channel timeout set to `{secs:g}s` (applies immediately without restart).",
+        )
+        cfg = get_triage_config()
+        active_env = [n for n in cfg["env_overrides"] if n == TRIAGE_ENV_TIMEOUT_S]
+        note = _triage_env_note(active_env, lang=lang)
+        return f"{msg_out}\n{note}" if note else msg_out
+
+    if sub == "checkin":
+        if len(tokens) != 2:
+            return t(
+                "用法：`/triage checkin <seconds|off>`（`off`/`0` 关闭，开启范围 15–600 秒）",
+                "Usage: `/triage checkin <seconds|off>` (`off`/`0` disables, or 15–600 seconds)",
+            )
+        try:
+            secs = set_triage_checkin(tokens[1])
+        except ValueError:
+            return t(
+                "用法：`/triage checkin <seconds|off>`（请填写 `off`/`0` 或 15–600 之间的数字）",
+                "Usage: `/triage checkin <seconds|off>` (enter `off`/`0` or a number between 15 and 600)",
+            )
+        if secs == 0.0:
+            msg_out = t(
+                "长耗时主动报平安已关闭（免重启立即生效）。",
+                "Proactive check-in disabled (applies immediately without restart).",
+            )
+        else:
+            msg_out = t(
+                f"长耗时主动报平安间隔已设为每 `{secs:g}s`（免重启立即生效）。",
+                f"Proactive check-in interval set to every `{secs:g}s` (applies immediately without restart).",
+            )
+        cfg = get_triage_config()
+        active_env = [n for n in cfg["env_overrides"] if n == TRIAGE_ENV_CHECKIN_S]
+        note = _triage_env_note(active_env, lang=lang)
+        return f"{msg_out}\n{note}" if note else msg_out
+
+    if sub == "reset" and len(tokens) == 1:
+        cfg = reset_triage_config()
+        msg_out = t(
+            "快轨分流配置已重置为默认（跟随主模型，超时 12s，主动报平安 45s；免重启立即生效）。",
+            "Fast-track triage config reset to defaults "
+            "(follows main model, timeout 12s, check-in 45s; applies immediately without restart).",
+        )
+        note = _triage_env_note(cfg["env_overrides"], lang=lang)
+        return f"{msg_out}\n{note}" if note else msg_out
+
+    return usage
 
 
 def _format_status(manager: Any, msg: InboundMessage) -> str:
@@ -852,6 +1287,8 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
         return _handle_lang(rest)
     if cmd == "/display":
         return _handle_display(rest)
+    if cmd == "/triage":
+        return _handle_triage(manager, msg, rest)
     if cmd == "/status":
         return _format_status(manager, msg)
     if cmd == "/veto":
