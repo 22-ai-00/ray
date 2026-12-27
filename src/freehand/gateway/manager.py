@@ -202,7 +202,11 @@ class _DeliveryStream:
         self._last_queued_notice_at: float = 0.0
         self._turn_is_peer_bot: bool = bool(is_peer_bot)
         self._proactive_checkin_count: int = 0
+        self._last_proactive_checkin_at: float = 0.0
+        self._last_side_interaction_at: float = 0.0
         self._last_side_or_checkin_at: float = 0.0
+        self._proactive_checkin_inflight_token: str = ""
+        self._suppress_checkin_turn: bool = False
         self._notice_lock = threading.Lock()
         self._thinking_emoji: str = str(getattr(adapter, "thinking_emoji", "THINKING") or "THINKING")
         self._thinking_reactions: list[tuple[str, str]] = []
@@ -275,15 +279,23 @@ class _DeliveryStream:
                 return True
             return False
 
+    def record_side_interaction(self, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        with self._notice_lock:
+            self._last_side_interaction_at = ts
+            self._last_side_or_checkin_at = ts
+
     def record_busy_exchange(self, user_text: str, reply_text: str, route: str) -> None:
         clean_reply = str(reply_text or "").strip()
         if not clean_reply:
             return
         clean_user = " ".join(str(user_text or "").split())[:160]
         clipped_reply = " ".join(clean_reply.split())[:220]
+        now_ts = time.monotonic()
         with self._notice_lock:
             self._last_busy_reply = clean_reply
-            self._last_side_or_checkin_at = time.monotonic()
+            self._last_side_interaction_at = now_ts
+            self._last_side_or_checkin_at = now_ts
             self._recent_exchanges.append({
                 "user": clean_user,
                 "reply": clipped_reply,
@@ -429,6 +441,8 @@ class _DeliveryStream:
                 cur_orig = active_orig_fn()
                 if isinstance(cur_orig, dict) and _is_foreign_origin({"origin": cur_orig}):
                     foreign_turn = True
+                    with self._notice_lock:
+                        self._suppress_checkin_turn = True
 
         def _turn_mode() -> str:
             nonlocal turn_display_mode
@@ -478,7 +492,11 @@ class _DeliveryStream:
             with self._notice_lock:
                 self._last_queued_notice_at = 0.0
                 self._proactive_checkin_count = 0
+                self._last_proactive_checkin_at = 0.0
+                self._last_side_interaction_at = 0.0
                 self._last_side_or_checkin_at = 0.0
+                self._proactive_checkin_inflight_token = ""
+                self._suppress_checkin_turn = bool(in_handback or foreign_turn)
                 self._turn_is_peer_bot = False
                 self._active_turn_token = uuid.uuid4().hex[:12]
                 self._recent_exchanges.clear()
@@ -624,17 +642,14 @@ class _DeliveryStream:
                 or not getattr(self.controller, "busy", False)
             ):
                 return
-            with self._notice_lock:
-                if self._turn_is_peer_bot:
-                    return
             try:
                 cfg = triage.load_triage_config()
-                proactive_checkin_s = float(
+                threshold_s = float(
                     cfg.get("proactive_checkin_s", triage.DEFAULT_PROACTIVE_CHECKIN_S)
                 )
             except (TypeError, ValueError, Exception):  # noqa: BLE001
                 return
-            if not math.isfinite(proactive_checkin_s) or proactive_checkin_s <= 0.0:
+            if not math.isfinite(threshold_s) or threshold_s <= 0.0:
                 return
             long_snap_fn = getattr(self.controller, "long_running_snapshot", None)
             if callable(long_snap_fn):
@@ -658,6 +673,8 @@ class _DeliveryStream:
                     "retrying": bool(getattr(self.controller, "retry", None)),
                     "tool_count": int(getattr(self.controller, "active_tool_count", 0) or 0),
                     "active_turn_text": str(getattr(self.controller, "active_turn_text", "") or ""),
+                    "recent_steps": list(getattr(self.controller, "active_recent_steps", ()) or ()),
+                    "reasoning_summary": str(getattr(self.controller, "active_reasoning_summary", "") or ""),
                 }
             if not snap.get("busy"):
                 return
@@ -667,25 +684,46 @@ class _DeliveryStream:
             try:
                 elapsed_s = float(snap.get("elapsed_s") or 0.0)
                 step_elapsed_s = float(snap.get("step_elapsed_s") or 0.0)
-                idle_s = float(snap.get("idle_s") or 0.0)
             except (TypeError, ValueError):
                 return
             retrying_flag = bool(snap.get("retrying") or self._retrying)
-            if elapsed_s < proactive_checkin_s:
+            if elapsed_s < threshold_s:
                 return
-            if not (step_elapsed_s >= proactive_checkin_s or retrying_flag or idle_s >= proactive_checkin_s):
-                return
-            cooldown_s = max(proactive_checkin_s * 1.8, 90.0)
             with self._notice_lock:
-                if self._turn_is_peer_bot or self._proactive_checkin_count >= 2:
-                    return
                 if (
-                    self._last_side_or_checkin_at > 0.0
-                    and (now_mono - self._last_side_or_checkin_at) < cooldown_s
+                    self._closed
+                    or self._turn_is_peer_bot
+                    or self._suppress_checkin_turn
+                    or self._proactive_checkin_inflight_token == self._active_turn_token
                 ):
                     return
-                self._proactive_checkin_count += 1
-                self._last_side_or_checkin_at = now_mono
+                count = self._proactive_checkin_count
+                if count >= 2:
+                    return
+                if (
+                    self._last_side_interaction_at > 0.0
+                    and (now_mono - self._last_side_interaction_at) < threshold_s
+                ):
+                    return
+                if count == 1:
+                    min_cooldown_s = max(360.0, 2.0 * threshold_s)
+                    if (
+                        self._last_proactive_checkin_at <= 0.0
+                        or (now_mono - self._last_proactive_checkin_at) < min_cooldown_s
+                    ):
+                        return
+                    is_genuinely_long = (
+                        retrying_flag
+                        or step_elapsed_s >= max(180.0, threshold_s)
+                        or elapsed_s >= max(600.0, 3.0 * threshold_s)
+                    )
+                    if not is_genuinely_long:
+                        return
+                turn_token = self._active_turn_token
+                self._proactive_checkin_inflight_token = turn_token
+                checkin_index = count + 1
+                side_snapshot_at = self._last_side_interaction_at
+                reply_to_snap = self.reply_to
             raw_doing = snap.get("doing")
             if isinstance(raw_doing, dict):
                 doing_str = str(
@@ -693,20 +731,90 @@ class _DeliveryStream:
                 ).strip()
             else:
                 doing_str = str(raw_doing or "").strip()
-            try:
-                msg_text = triage.build_proactive_checkin_message(
-                    turn_text,
-                    elapsed_s=elapsed_s,
-                    step_elapsed_s=step_elapsed_s,
-                    tool_name=str(snap.get("tool_name") or ""),
-                    doing=doing_str,
-                    retrying=retrying_flag,
-                    tool_count=int(snap.get("tool_count") or 0),
-                )
-            except Exception:  # noqa: BLE001
-                return
-            if msg_text:
-                self._safe_send(OutboundMessage(chat_id=self.chat_id, text=msg_text, reply_to=self.reply_to))
+            tool_name_str = str(snap.get("tool_name") or "")
+            tool_count_int = int(snap.get("tool_count") or 0)
+            recent_steps_list = [str(s) for s in (snap.get("recent_steps") or ()) if str(s or "").strip()]
+            reasoning_str = str(snap.get("reasoning_summary") or "")
+            has_llm = bool(
+                getattr(self.controller, "agent", None) is not None
+                or cfg.get("profile")
+                or cfg.get("model")
+            )
+
+            def _deliver_checkin() -> None:
+                try:
+                    try:
+                        if has_llm:
+                            msg_text = triage.generate_proactive_checkin_message(
+                                self.controller,
+                                turn_text,
+                                elapsed_s=elapsed_s,
+                                step_elapsed_s=step_elapsed_s,
+                                tool_name=tool_name_str,
+                                doing=doing_str,
+                                retrying=retrying_flag,
+                                tool_count=tool_count_int,
+                                recent_steps=recent_steps_list,
+                                reasoning_summary=reasoning_str,
+                                triage_config=cfg,
+                                checkin_index=checkin_index,
+                            )
+                        else:
+                            msg_text = triage.build_proactive_checkin_message(
+                                turn_text,
+                                elapsed_s=elapsed_s,
+                                step_elapsed_s=step_elapsed_s,
+                                tool_name=tool_name_str,
+                                doing=doing_str,
+                                retrying=retrying_flag,
+                                tool_count=tool_count_int,
+                                checkin_index=checkin_index,
+                            )
+                    except Exception:  # noqa: BLE001
+                        msg_text = triage.build_proactive_checkin_message(
+                            turn_text,
+                            elapsed_s=elapsed_s,
+                            step_elapsed_s=step_elapsed_s,
+                            tool_name=tool_name_str,
+                            doing=doing_str,
+                            retrying=retrying_flag,
+                            tool_count=tool_count_int,
+                            checkin_index=checkin_index,
+                        )
+                    if not msg_text:
+                        return
+                    now_done = time.monotonic()
+                    with self._notice_lock:
+                        if (
+                            self._closed
+                            or self._turn_is_peer_bot
+                            or self._suppress_checkin_turn
+                            or self._active_turn_token != turn_token
+                            or self._proactive_checkin_count >= 2
+                            or self._last_side_interaction_at > side_snapshot_at
+                            or (
+                                self._last_side_interaction_at > 0.0
+                                and (now_done - self._last_side_interaction_at) < threshold_s
+                            )
+                            or not bool(getattr(self.controller, "busy", False))
+                        ):
+                            return
+                        self._proactive_checkin_count += 1
+                        self._last_proactive_checkin_at = now_done
+                        self._last_side_or_checkin_at = now_done
+                    self._safe_send(
+                        OutboundMessage(chat_id=self.chat_id, text=msg_text, reply_to=reply_to_snap)
+                    )
+                finally:
+                    with self._notice_lock:
+                        if self._proactive_checkin_inflight_token == turn_token:
+                            self._proactive_checkin_inflight_token = ""
+
+            threading.Thread(
+                target=_deliver_checkin,
+                name="ray-proactive-checkin",
+                daemon=True,
+            ).start()
 
         try:
             while not self._closed:
@@ -740,6 +848,8 @@ class _DeliveryStream:
                     if is_foreign:
                         if not ev.get("queued"):
                             foreign_turn = True
+                            with self._notice_lock:
+                                self._suppress_checkin_turn = True
                         continue
                     if ev_source.startswith(_PROACTIVE_SOURCES):
                         foreign_turn = False
@@ -758,7 +868,12 @@ class _DeliveryStream:
                         else:
                             with self._notice_lock:
                                 self._proactive_checkin_count = 0
+                                self._last_proactive_checkin_at = 0.0
+                                self._last_side_interaction_at = 0.0
                                 self._last_side_or_checkin_at = 0.0
+                                self._proactive_checkin_inflight_token = ""
+                                self._suppress_checkin_turn = False
+                                self._active_turn_token = uuid.uuid4().hex[:12]
                         with self._notice_lock:
                             self._turn_is_peer_bot = (
                                 "[Peer bot @mention |" in str(ev.get("text") or "")[:200]
@@ -2007,6 +2122,14 @@ class GatewayManager:
 
         cmd_reply = commands.handle_command(self, msg)
         if cmd_reply is not None:
+            if not getattr(msg, "is_bot", False):
+                with self._lock:
+                    live_streams = [
+                        st for k, st in self._deliveries.items()
+                        if k[1] == msg.platform and k[2] == msg.chat_id and not st._closed
+                    ]
+                for st in live_streams:
+                    st.record_side_interaction()
             cmd_burst_key = (msg.platform, msg.chat_id, msg.sender_id)
             self._cancel_burst(cmd_burst_key)
             self._cancel_busy_burst(cmd_burst_key)
@@ -2356,6 +2479,9 @@ class GatewayManager:
         with self._triage_lock_for(key):
             with self._lock:
                 cur_stream = self._deliveries.get(key)
+            is_peer_bot = bool(getattr(msg, "is_bot", False))
+            if not is_peer_bot and cur_stream is not None:
+                cur_stream.record_side_interaction()
             fresh = self._snapshot_busy_context(controller, cur_stream)
             eff_turn_text = str(fresh.get("turn_text") or snap_turn_text)
             eff_tool_count = max(int(fresh.get("tool_count") or 0), int(snap_tool_count or 0))
@@ -2835,6 +2961,8 @@ class GatewayManager:
         snap_side_exchanges = list(ctx.get("recent_side_exchanges") or ())
 
         is_peer_bot = bool(getattr(msg, "is_bot", False))
+        if is_busy and not is_peer_bot and existing_stream is not None:
+            existing_stream.record_side_interaction()
         is_natural_interrupt = not is_peer_bot and triage.is_natural_interrupt_request(raw_text)
         if is_natural_interrupt and not from_busy_burst:
             self._cancel_busy_burst(burst_key)

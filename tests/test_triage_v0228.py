@@ -37,7 +37,7 @@ def test_load_triage_config_defaults_validation_env_and_readonly(tmp_path, monke
         "profile": "",
         "model": "",
         "timeout_s": 12.0,
-        "proactive_checkin_s": 45.0,
+        "proactive_checkin_s": 180.0,
     }
     assert not root.exists()
 
@@ -69,11 +69,11 @@ def test_load_triage_config_defaults_validation_env_and_readonly(tmp_path, monke
         cfg_path.write_text(json.dumps({"triage": {"timeout_s": bad_timeout}}), encoding="utf-8")
         assert triage.load_triage_config(root)["timeout_s"] == 12.0
 
-    for bad_checkin in (True, False, None, "", "abc", "nan", "inf", -5, 5.0, 14.9, 600.1):
+    for bad_checkin in (True, False, None, "", "abc", "nan", "inf", -5, 5.0, 14.9, 1800.1):
         cfg_path.write_text(json.dumps({"triage": {"proactive_checkin_s": bad_checkin}}), encoding="utf-8")
-        assert triage.load_triage_config(root)["proactive_checkin_s"] == 45.0
+        assert triage.load_triage_config(root)["proactive_checkin_s"] == 180.0
 
-    # Zero disables proactive check-ins; boundary values 3.0 / 45.0 / 15.0 / 600.0 are valid.
+    # Zero disables proactive check-ins; boundary values 3.0 / 45.0 / 15.0 / 1800.0 are valid.
     cfg_path.write_text(
         json.dumps({"triage": {"timeout_s": 3.0, "proactive_checkin_s": 0}}),
         encoding="utf-8",
@@ -82,11 +82,11 @@ def test_load_triage_config_defaults_validation_env_and_readonly(tmp_path, monke
     assert triage.load_triage_config(root)["proactive_checkin_s"] == 0.0
 
     cfg_path.write_text(
-        json.dumps({"triage": {"timeout_s": 45.0, "proactive_checkin_s": 600.0}}),
+        json.dumps({"triage": {"timeout_s": 45.0, "proactive_checkin_s": 1800.0}}),
         encoding="utf-8",
     )
     assert triage.load_triage_config(root)["timeout_s"] == 45.0
-    assert triage.load_triage_config(root)["proactive_checkin_s"] == 600.0
+    assert triage.load_triage_config(root)["proactive_checkin_s"] == 1800.0
 
     # Env overrides valid file values; invalid env values retain validated file values.
     cfg_path.write_text(
@@ -377,7 +377,9 @@ def test_build_live_status_reply_with_workers_and_compat(monkeypatch):
         active_tool_count=2,
         elapsed_s=25.0,
     )
-    assert "排查网关重连" in plain
+    assert "排查网关重连" not in plain
+    assert "已执行" not in plain
+    assert "「" not in plain
     assert plain == triage.synthesize_status_reply(
         "进展怎么样",
         active_turn_text="排查网关重连",
@@ -386,7 +388,7 @@ def test_build_live_status_reply_with_workers_and_compat(monkeypatch):
     )
 
     now = time.time()
-    # One running worker + terminal worker (must be ignored).
+    # One running worker + terminal worker (must be ignored); keeps step info, avoids prompt echo.
     one_zh = triage.build_live_status_reply(
         "进展怎么样",
         active_turn_text="修日志格式",
@@ -397,10 +399,12 @@ def test_build_live_status_reply_with_workers_and_compat(monkeypatch):
             {"id": "w-done", "title": "已完成旧任务", "status": "completed", "elapsed_s": 99.0},
         ],
     )
-    assert "修日志格式" in one_zh
+    assert "修日志格式" not in one_zh
+    assert "pytest -q tests/test_a.py" in one_zh
     assert "全量构建" in one_zh
     assert "运行中" in one_zh
     assert "已完成旧任务" not in one_zh
+    assert "已执行" not in one_zh
 
     # Two workers (running + queued via started_at) and non-repeating via recent_conversation.
     two_zh = triage.build_live_status_reply(
@@ -412,6 +416,7 @@ def test_build_live_status_reply_with_workers_and_compat(monkeypatch):
             {"id": "w-2", "title": "数据导出", "status": "queued"},
         ],
     )
+    assert "修日志格式" not in two_zh
     assert "全量构建" in two_zh and "数据导出" in two_zh and "排队中" in two_zh
     two_zh_alt = triage.build_live_status_reply(
         "还在跑吗",
@@ -425,7 +430,7 @@ def test_build_live_status_reply_with_workers_and_compat(monkeypatch):
     )
     assert two_zh_alt != two_zh
 
-    # Three+ workers in English.
+    # Three+ workers in English without echoing raw active_turn_text or tool counters.
     monkeypatch.setenv("RAY_LANG", "en")
     three_en = triage.build_live_status_reply(
         "any updates?",
@@ -438,7 +443,8 @@ def test_build_live_status_reply_with_workers_and_compat(monkeypatch):
             {"id": "w-3", "title": "doc sync", "status": "running", "elapsed_s": 12.0},
         ],
     )
-    assert "Refactor retry logic" in three_en
+    assert "Refactor retry logic" not in three_en
+    assert "tool step" not in three_en
     assert "nightly build" in three_en
     assert "csv export" in three_en
     assert "1 other background worker" in three_en
@@ -503,45 +509,231 @@ def test_is_natural_interrupt_request_precision():
 
 def test_build_proactive_checkin_message_bilingual_and_redacted(monkeypatch):
     secret = _synth_token()
+    banned = ("跟你说一声", "还在推进（约", "已做 ", "已跑 ", "这一步已跑", "Quick heads-up", "step(s) in")
+
     monkeypatch.setenv("RAY_LANG", "zh")
     zh_retry = triage.build_proactive_checkin_message(
         f"升级网关 {secret}",
-        elapsed_s=50.0,
+        elapsed_s=195.0,
         retrying=True,
-    )
-    assert "重试" in zh_retry
-    assert secret not in zh_retry
-
-    zh_step = triage.build_proactive_checkin_message(
-        "跑回归测试",
-        elapsed_s=75.0,
-        step_elapsed_s=30.0,
-        doing="执行 pytest 套件",
+        doing="Check if ZSpace mounted",
+        tool_name="bash",
         tool_count=4,
     )
-    assert "跑回归测试" in zh_step and "执行 pytest 套件" in zh_step and "30 秒" in zh_step
-
-    zh_idle = triage.build_proactive_checkin_message("整理周报", elapsed_s=45.0, tool_count=2)
-    assert "整理周报" in zh_idle and "2 步" in zh_idle
+    zh_first = triage.build_proactive_checkin_message(
+        "帮我装 rclone 配极空间同步",
+        elapsed_s=185.0,
+        step_elapsed_s=25.0,
+        doing="Install rclone package",
+        tool_name="bash",
+        tool_count=4,
+    )
+    zh_second = triage.build_proactive_checkin_message(
+        "帮我装 rclone 配极空间同步",
+        elapsed_s=220.0,
+        step_elapsed_s=20.0,
+        doing="Install rclone package",
+        tool_count=5,
+        checkin_index=2,
+    )
+    zh_stalled = triage.build_proactive_checkin_message(
+        "跑回归测试",
+        elapsed_s=620.0,
+        step_elapsed_s=190.0,
+    )
+    assert "重试" in zh_retry
+    assert zh_first != zh_retry and zh_second != zh_first and zh_second != zh_retry
+    assert zh_stalled == zh_second
+    for text in (zh_retry, zh_first, zh_second, zh_stalled):
+        assert secret not in text
+        assert "升级网关" not in text and "rclone" not in text and "跑回归测试" not in text
+        assert "Check if ZSpace" not in text and "Install rclone" not in text and "bash" not in text
+        assert "约 " not in text
+        assert not any(tok in text for tok in banned)
 
     monkeypatch.setenv("RAY_LANG", "en")
-    en_retry = triage.build_proactive_checkin_message("deploy checks", elapsed_s=65.0, retrying=True)
-    assert "retrying" in en_retry and "deploy checks" in en_retry
-
-    en_step = triage.build_proactive_checkin_message(
-        "audit logs",
-        elapsed_s=80.0,
-        step_elapsed_s=22.0,
-        tool_name="bash",
-        tool_count=3,
+    en_retry = triage.build_proactive_checkin_message(
+        "deploy checks", elapsed_s=190.0, retrying=True, doing="git status"
     )
-    assert "audit logs" in en_step and "bash" in en_step and "22s" in en_step
+    en_first = triage.build_proactive_checkin_message(
+        "audit logs", elapsed_s=185.0, step_elapsed_s=22.0, tool_name="bash", tool_count=3
+    )
+    en_second = triage.build_proactive_checkin_message(
+        "audit logs", elapsed_s=650.0, step_elapsed_s=190.0, tool_name="bash", tool_count=6, checkin_index=2
+    )
+    assert "retrying" in en_retry.lower()
+    assert en_first != en_retry and en_second != en_first and en_second != en_retry
+    for text in (en_retry, en_first, en_second):
+        assert "deploy checks" not in text and "audit logs" not in text
+        assert "git status" not in text and "bash" not in text
+        assert "~" not in text
+        assert not any(tok in text for tok in banned)
 
     # Explicit lang overrides RAY_LANG.
-    forced_zh = triage.build_proactive_checkin_message("audit logs", elapsed_s=45.0, lang="zh")
-    assert "跟你说一声" in forced_zh
-    forced_en = triage.build_proactive_checkin_message("整理周报", elapsed_s=45.0, lang="en")
-    assert "Quick heads-up" in forced_en
+    forced_zh = triage.build_proactive_checkin_message("audit logs", elapsed_s=185.0, lang="zh")
+    assert forced_zh == zh_first
+    forced_en = triage.build_proactive_checkin_message("整理周报", elapsed_s=185.0, lang="en")
+    assert forced_en == en_first
+
+
+def test_generate_proactive_checkin_message_llm_persona_and_filters(tmp_path, monkeypatch):
+    root = tmp_path / "ci-home"
+    root.mkdir()
+    monkeypatch.setenv("FREEHAND_ASSISTANT_HOME", str(root))
+    (root / "SELF.md").write_text("# SELF\n\n我是说话利落的伙伴 Ray。\n", encoding="utf-8")
+    store = asst_providers.ProviderStore()
+    fake_key = _synth_token()
+    seen_sys_zh: list[str] = []
+
+    # 1. Fast profile via FakeChat with SELF.md persona cue (zh and en), main untouched, tools=[].
+    fast_zh = FakeChat([
+        {"content": "正在帮你装 rclone 和配极空间同步工具，弄好马上发你。"},
+    ])
+    fast_en = FakeChat([
+        {"content": "Still setting up rclone and the backup script — I'll send it over as soon as it's ready."},
+    ])
+    main_unused = FakeChat([{"content": "unused"}])
+    try:
+        store.add_profile("ci-zh", protocol="openai-chat", api_base=fast_zh.url, model="mini-zh", api_key=fake_key)
+        store.add_profile("ci-en", protocol="openai-chat", api_base=fast_en.url, model="mini-en", api_key=fake_key)
+        ctrl = SimpleNamespace(
+            dir=tmp_path / "ci-sess",
+            agent=SimpleNamespace(cfg={
+                "provider": "openai-chat",
+                "model": "main-heavy",
+                "api_base": main_unused.url,
+                "auth": "none",
+            }),
+        )
+
+        monkeypatch.setenv("RAY_LANG", "zh")
+        got_zh = triage.generate_proactive_checkin_message(
+            ctrl,
+            "帮我把极空间自动备份脚本部署好",
+            elapsed_s=190.0,
+            doing="Install rclone package",
+            triage_config={"profile": "ci-zh", "timeout_s": 12.0},
+        )
+        assert got_zh == "正在帮你装 rclone 和配极空间同步工具，弄好马上发你。"
+        assert len(fast_zh.requests) == 1
+        assert fast_zh.requests[0].get("model") == "mini-zh"
+        assert fast_zh.requests[0].get("tools") == []
+        seen_sys_zh.append(json.dumps(fast_zh.requests[0], ensure_ascii=False))
+        assert "说话利落的伙伴 Ray" in seen_sys_zh[0]
+        assert len(main_unused.requests) == 0
+
+        monkeypatch.setenv("RAY_LANG", "en")
+        got_en = triage.generate_proactive_checkin_message(
+            ctrl,
+            "Set up automated nightly backup to NAS",
+            elapsed_s=190.0,
+            doing="Install rclone package",
+            triage_config={"profile": "ci-en", "timeout_s": 12.0},
+        )
+        assert got_en == "Still setting up rclone and the backup script — I'll send it over as soon as it's ready."
+        assert len(fast_en.requests) == 1
+        assert fast_en.requests[0].get("model") == "mini-en"
+        assert fast_en.requests[0].get("tools") == []
+        assert len(main_unused.requests) == 0
+    finally:
+        fast_zh.close()
+        fast_en.close()
+        main_unused.close()
+
+    # 2. Strip <think>, markdown fences, and outer quotes.
+    ctrl_r = SimpleNamespace(dir=tmp_path / "ci-runner", agent=None)
+    monkeypatch.setenv("RAY_LANG", "zh")
+    wrapped = (
+        '<think>先想想怎么说得自然一点</think>\n'
+        '```\n“正在跑备份脚本并核对目录，弄好马上发你。”\n```'
+    )
+    assert triage.generate_proactive_checkin_message(
+        ctrl_r, "配置自动备份", runner=lambda _p: wrapped
+    ) == "正在跑备份脚本并核对目录，弄好马上发你。"
+
+    # 3. Post-filter rejections fall back cleanly to deterministic natural phrasing.
+    zh_fb = triage.build_proactive_checkin_message("帮我配置极空间和云盘的增量同步任务", lang="zh")
+    bad_zh_outputs = (
+        "",
+        "   ",
+        "<think>只有思考没有正文</think>",
+        "好" * 165,
+        "跟你说一声，这边还在处理。",
+        "还在推进（约 3 分钟），稍等。",
+        "已做 4 步，马上好。",
+        "这一步已跑 2 分钟，继续盯着。",
+        "「帮我配置极空间和云盘的增量同步任务」还在处理中。",
+        "还在忙帮我配置极空间和云盘的增量同步任务这件事，弄完发你。",
+        "正在 Check if ZSpace...，稍等一会儿。",
+        "正在跑 Install rclone...，弄好马上发你。",
+        "正在跑 pytest -q tests/test_a.py，稍等。",
+        "正在处理 Check if ZSpace 挂载状态，弄好发你。",
+        "正在跑 ZSpace mount 检查，稍等一会儿。",
+        "Still working on it right now.",
+        f"正在用 {fake_key} 调用接口，稍等。",
+        '{"route":"quick_reply","reply":"正在处理"}',
+    )
+    for bad in bad_zh_outputs:
+        res = triage.generate_proactive_checkin_message(
+            ctrl_r,
+            "帮我配置极空间和云盘的增量同步任务",
+            doing="ZSpace mount check",
+            lang="zh",
+            runner=lambda _p, b=bad: b,
+        )
+        assert res == zh_fb, f"expected fallback for {bad!r}, got {res!r}"
+
+    en_fb = triage.build_proactive_checkin_message(
+        "Please configure automated nightly backups to remote storage", lang="en"
+    )
+    bad_en_outputs = (
+        "Quick heads-up — still moving along.",
+        "2 step(s) in, still running.",
+        'Still working on "Please configure automated nightly backups to remote storage".',
+        "Still trying to configure automated nightly backups to remote right now.",
+        "正在帮你处理，弄好马上发你。",
+        'Still running "Install rclone package for sync" — almost done.',
+    )
+    for bad in bad_en_outputs:
+        res = triage.generate_proactive_checkin_message(
+            ctrl_r,
+            "Please configure automated nightly backups to remote storage",
+            doing="Install rclone package for sync",
+            lang="en",
+            runner=lambda _p, b=bad: b,
+        )
+        assert res == en_fb, f"expected en fallback for {bad!r}, got {res!r}"
+
+    # 4. Timeout and HTTP 500 error fall back cleanly within budget.
+    release = threading.Event()
+
+    def _slow_ci(_p: str) -> str:
+        release.wait(timeout=2.0)
+        return "太晚了不该出现。"
+
+    t0 = time.monotonic()
+    timed = triage.generate_proactive_checkin_message(
+        ctrl_r, "备份任务", lang="zh", timeout_s=0.1, runner=_slow_ci
+    )
+    release.set()
+    assert (time.monotonic() - t0) < 1.0
+    assert timed == triage.build_proactive_checkin_message("备份任务", lang="zh")
+
+    err_srv = FakeChat([("error", 500, {"error": {"message": "boom"}})])
+    try:
+        err_ctrl = SimpleNamespace(
+            dir=tmp_path / "ci-err",
+            agent=SimpleNamespace(cfg={
+                "provider": "openai-chat",
+                "model": "main-heavy",
+                "api_base": err_srv.url,
+                "auth": "none",
+            }),
+        )
+        err_res = triage.generate_proactive_checkin_message(err_ctrl, "备份任务", lang="zh", timeout_s=2.0)
+        assert err_res == triage.build_proactive_checkin_message("备份任务", lang="zh")
+    finally:
+        err_srv.close()
 
 
 def test_six_way_routing_validation_prompts_and_peer_bot_redlines(tmp_path, monkeypatch):

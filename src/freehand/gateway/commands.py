@@ -29,7 +29,7 @@ HELP_TEXT_ZH = (
     "**模型与备用降级**\n"
     "- `/model [profile|profile:model|name]` — 查看或切换模型/配置（并清除冷却状态）\n"
     "- `/model fallback [set <p1> [p2 ...]|clear]` — 查看或配置自动降级备用模型链\n"
-    "- `/triage [model <profile|model>|timeout <3-45>|checkin <15-600|off>|reset]` — "
+    "- `/triage [model <profile|model>|timeout <3-45>|checkin <15-1800|off>|reset]` — "
     "查看或热更新忙时快轨分流模型、超时与长耗时主动报平安\n"
     "- `/providers` — 列出已配置的模型/订阅配置（脱敏）与备用链\n"
     "- `/auth [provider]` — 查看本机订阅 CLI 与 API Key 登录状态（脱敏）\n"
@@ -70,7 +70,7 @@ HELP_TEXT_EN = (
     "**Models & Automatic Fallback**\n"
     "- `/model [profile|profile:model|name]` — show or switch model/profile (clears cooldown)\n"
     "- `/model fallback [set <p1> [p2 ...]|clear]` — inspect or manage automatic fallback chain\n"
-    "- `/triage [model <profile|model>|timeout <3-45>|checkin <15-600|off>|reset]` — "
+    "- `/triage [model <profile|model>|timeout <3-45>|checkin <15-1800|off>|reset]` — "
     "inspect or live-update busy fast-track triage model, timeout, and proactive check-in\n"
     "- `/providers` — list configured provider profiles (redacted) and fallback chain\n"
     "- `/auth [provider]` — show redacted subscription CLI and API-key auth status\n"
@@ -150,9 +150,9 @@ HELP_CONFIG_TEXT_ZH = (
     "\n"
     "10. **忙时快轨分流与主动报平安（Fast-Track Triage & Check-In）**\n"
     "   - 指令：`/triage` · `/triage model <profile_or_model>` · `/triage timeout <3-45>` · "
-    "`/triage checkin <15-600|off>` · `/triage reset`（免重启即时生效）\n"
+    "`/triage checkin <15-1800|off>` · `/triage reset`（免重启即时生效）\n"
     "   - CLI：`ray model --triage-model <profile_or_model>` · `ray model --clear-triage-model` · `ray doctor`\n"
-    "   - 参数：`assistant.json[\"triage\"]`（`profile`、`model`、`timeout_s`=12、`proactive_checkin_s`=45）；"
+    "   - 参数：`assistant.json[\"triage\"]`（`profile`、`model`、`timeout_s`=12、`proactive_checkin_s`=180）；"
     "环境变量：`FREEHAND_TRIAGE_PROFILE`、`FREEHAND_TRIAGE_MODEL`、`FREEHAND_TRIAGE_TIMEOUT_S`、"
     "`FREEHAND_PROACTIVE_CHECKIN_S`"
 )
@@ -215,9 +215,9 @@ HELP_CONFIG_TEXT_EN = (
     "\n"
     "10. **Fast-Track Triage & Proactive Check-In**\n"
     "   - Commands: `/triage` · `/triage model <profile_or_model>` · `/triage timeout <3-45>` · "
-    "`/triage checkin <15-600|off>` · `/triage reset` (applies immediately without restart)\n"
+    "`/triage checkin <15-1800|off>` · `/triage reset` (applies immediately without restart)\n"
     "   - CLI: `ray model --triage-model <profile_or_model>` · `ray model --clear-triage-model` · `ray doctor`\n"
-    "   - Settings: `assistant.json[\"triage\"]` (`profile`, `model`, `timeout_s`=12, `proactive_checkin_s`=45); "
+    "   - Settings: `assistant.json[\"triage\"]` (`profile`, `model`, `timeout_s`=12, `proactive_checkin_s`=180); "
     "env overrides: `FREEHAND_TRIAGE_PROFILE`, `FREEHAND_TRIAGE_MODEL`, `FREEHAND_TRIAGE_TIMEOUT_S`, "
     "`FREEHAND_PROACTIVE_CHECKIN_S`"
 )
@@ -342,9 +342,9 @@ def _handle_display(rest: str) -> str:
 TRIAGE_DEFAULT_TIMEOUT_S = 12.0
 TRIAGE_MIN_TIMEOUT_S = 3.0
 TRIAGE_MAX_TIMEOUT_S = 45.0
-TRIAGE_DEFAULT_CHECKIN_S = 45.0
+TRIAGE_DEFAULT_CHECKIN_S = 180.0
 TRIAGE_MIN_CHECKIN_S = 15.0
-TRIAGE_MAX_CHECKIN_S = 600.0
+TRIAGE_MAX_CHECKIN_S = 1800.0
 TRIAGE_ENV_PROFILE = "FREEHAND_TRIAGE_PROFILE"
 TRIAGE_ENV_MODEL = "FREEHAND_TRIAGE_MODEL"
 TRIAGE_ENV_TIMEOUT_S = "FREEHAND_TRIAGE_TIMEOUT_S"
@@ -546,7 +546,7 @@ def set_triage_timeout(value: Any, *, home_root: Path | None = None) -> float:
 
 
 def set_triage_checkin(value: Any, *, home_root: Path | None = None) -> float:
-    """Validate (0/off or 15-600s) and persist assistant.json['triage']['proactive_checkin_s'] atomically (0600)."""
+    """Validate (0/off or 15-1800s) and persist assistant.json['triage']['proactive_checkin_s'] atomically (0600)."""
     parsed = _parse_triage_checkin(value)
     if parsed is None:
         raise ValueError(
@@ -599,8 +599,8 @@ def _handle_triage(manager: Any, msg: InboundMessage, rest: str) -> str:
         )
 
     usage = t(
-        "用法：`/triage [model <profile_or_model>|timeout <3-45>|checkin <15-600|off>|reset]`",
-        "Usage: `/triage [model <profile_or_model>|timeout <3-45>|checkin <15-600|off>|reset]`",
+        "用法：`/triage [model <profile_or_model>|timeout <3-45>|checkin <15-1800|off>|reset]`",
+        "Usage: `/triage [model <profile_or_model>|timeout <3-45>|checkin <15-1800|off>|reset]`",
     )
     tokens = rest.split()
     prov_store = getattr(getattr(manager, "hub", None), "providers", None)
@@ -640,7 +640,10 @@ def _handle_triage(manager: Any, msg: InboundMessage, rest: str) -> str:
         timeout_s = cfg["timeout_s"]
         checkin_s = cfg["proactive_checkin_s"]
         checkin_line = (
-            t(f"主动报平安：每 `{checkin_s:g}s`", f"Proactive check-in: every `{checkin_s:g}s`")
+            t(
+                f"主动报平安：超过 `{checkin_s:g}s` 触发（范围 15–1800s）",
+                f"Proactive check-in: after `{checkin_s:g}s` (range 15–1800s)",
+            )
             if checkin_s > 0.0
             else t("主动报平安：已关闭", "Proactive check-in: off")
         )
@@ -713,15 +716,15 @@ def _handle_triage(manager: Any, msg: InboundMessage, rest: str) -> str:
     if sub == "checkin":
         if len(tokens) != 2:
             return t(
-                "用法：`/triage checkin <seconds|off>`（`off`/`0` 关闭，开启范围 15–600 秒）",
-                "Usage: `/triage checkin <seconds|off>` (`off`/`0` disables, or 15–600 seconds)",
+                "用法：`/triage checkin <seconds|off>`（`off`/`0` 关闭，开启范围 15–1800 秒）",
+                "Usage: `/triage checkin <seconds|off>` (`off`/`0` disables, or 15–1800 seconds)",
             )
         try:
             secs = set_triage_checkin(tokens[1])
         except ValueError:
             return t(
-                "用法：`/triage checkin <seconds|off>`（请填写 `off`/`0` 或 15–600 之间的数字）",
-                "Usage: `/triage checkin <seconds|off>` (enter `off`/`0` or a number between 15 and 600)",
+                "用法：`/triage checkin <seconds|off>`（请填写 `off`/`0` 或 15–1800 之间的数字）",
+                "Usage: `/triage checkin <seconds|off>` (enter `off`/`0` or a number between 15 and 1800)",
             )
         if secs == 0.0:
             msg_out = t(
@@ -730,8 +733,8 @@ def _handle_triage(manager: Any, msg: InboundMessage, rest: str) -> str:
             )
         else:
             msg_out = t(
-                f"长耗时主动报平安间隔已设为每 `{secs:g}s`（免重启立即生效）。",
-                f"Proactive check-in interval set to every `{secs:g}s` (applies immediately without restart).",
+                f"长耗时主动报平安阈值已设为 `{secs:g}s`（免重启立即生效）。",
+                f"Proactive check-in threshold set to `{secs:g}s` (applies immediately without restart).",
             )
         cfg = get_triage_config()
         active_env = [n for n in cfg["env_overrides"] if n == TRIAGE_ENV_CHECKIN_S]
@@ -741,9 +744,9 @@ def _handle_triage(manager: Any, msg: InboundMessage, rest: str) -> str:
     if sub == "reset" and len(tokens) == 1:
         cfg = reset_triage_config()
         msg_out = t(
-            "快轨分流配置已重置为默认（跟随主模型，超时 12s，主动报平安 45s；免重启立即生效）。",
+            "快轨分流配置已重置为默认（跟随主模型，超时 12s，主动报平安 180s；免重启立即生效）。",
             "Fast-track triage config reset to defaults "
-            "(follows main model, timeout 12s, check-in 45s; applies immediately without restart).",
+            "(follows main model, timeout 12s, check-in 180s; applies immediately without restart).",
         )
         note = _triage_env_note(cfg["env_overrides"], lang=lang)
         return f"{msg_out}\n{note}" if note else msg_out

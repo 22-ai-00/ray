@@ -99,7 +99,7 @@ def test_triage_helpers_readonly_permissions_validation_and_env_precedence(tmp_p
         "model": "",
         "follow_main": True,
         "timeout_s": 12.0,
-        "proactive_checkin_s": 45.0,
+        "proactive_checkin_s": 180.0,
         "proactive_checkin_enabled": True,
         "source": "default",
         "env_overrides": [],
@@ -198,12 +198,12 @@ def test_triage_helpers_readonly_permissions_validation_and_env_precedence(tmp_p
     assert commands.get_triage_config(home_root=home)["source"] == "default"
     assistant_home.atomic_write_json(
         target,
-        {"triage": {"timeout_s": True, "proactive_checkin_s": 999}},
+        {"triage": {"timeout_s": True, "proactive_checkin_s": 1801}},
         mode=0o600,
     )
     safe_cfg = commands.get_triage_config(home_root=home)
     assert safe_cfg["timeout_s"] == 12.0
-    assert safe_cfg["proactive_checkin_s"] == 45.0
+    assert safe_cfg["proactive_checkin_s"] == 180.0
     assert safe_cfg["source"] == "default"
 
     # Checkin=0 alone still marks source="config".
@@ -245,9 +245,9 @@ def test_gateway_triage_commands_help_and_validation(tmp_path, monkeypatch, lang
         # Default view, status alias, and @botname stripping.
         d_txt = send("/triage")
         if lang == "zh":
-            assert "跟随主模型" in d_txt and "12s" in d_txt and "45s" in d_txt
+            assert "跟随主模型" in d_txt and "12s" in d_txt and "180s" in d_txt
         else:
-            assert "following main model" in d_txt and "12s" in d_txt and "45s" in d_txt
+            assert "following main model" in d_txt and "12s" in d_txt and "180s" in d_txt
         assert "12s" in send("/triage status")
         assert "12s" in send("/triage@mybot")
 
@@ -287,7 +287,7 @@ def test_gateway_triage_commands_help_and_validation(tmp_path, monkeypatch, lang
             ("0.0", 0.0),
             ("15", 15.0),
             ("90.5", 90.5),
-            ("600", 600.0),
+            ("1800", 1800.0),
         ):
             out = send(f"/triage checkin {raw}")
             if expected == 0.0:
@@ -298,7 +298,7 @@ def test_gateway_triage_commands_help_and_validation(tmp_path, monkeypatch, lang
 
         # Invalid checkin values leave assistant.json untouched.
         before_ci = t_path.read_text(encoding="utf-8")
-        for bad in ("", "14.9", "-1", "600.1", "nan", "inf", "abc", "30 60"):
+        for bad in ("", "14.9", "-1", "1800.1", "nan", "inf", "abc", "30 60"):
             reply = send(f"/triage checkin {bad}".strip())
             assert "/triage checkin" in reply
             assert t_path.read_text(encoding="utf-8") == before_ci
@@ -515,7 +515,7 @@ def test_cli_model_triage_flags_and_doctor_summary(tmp_path, monkeypatch, capsys
     assert rep_env["triage"]["source"] == "env"
     assert rep_env["triage"]["model"] == "Bearer <redacted>"
     assert rep_env["triage"]["timeout_s"] == 12.0
-    assert rep_env["triage"]["proactive_checkin_s"] == 45.0
+    assert rep_env["triage"]["proactive_checkin_s"] == 180.0
     assert rep_env["triage"]["env_overrides"] == ["FREEHAND_TRIAGE_MODEL"]
 
     # Missing home stays read-only and returns default triage summary without crashing.

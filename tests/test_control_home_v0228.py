@@ -525,7 +525,7 @@ def test_triage_settings_read_update_clamp_clear_and_validation(tmp_path):
         "profile": "",
         "model": "",
         "timeout_s": 12.0,
-        "proactive_checkin_s": 45.0,
+        "proactive_checkin_s": 180.0,
     }
     assert not missing_root.exists()
 
@@ -569,9 +569,9 @@ def test_triage_settings_read_update_clamp_clear_and_validation(tmp_path):
     assert assistant_home.update_triage_settings({"proactive_checkin_s": 5}, home_root=root)[
         "proactive_checkin_s"
     ] == 15.0
-    assert assistant_home.update_triage_settings({"proactive_checkin_s": 1200}, home_root=root)[
+    assert assistant_home.update_triage_settings({"proactive_checkin_s": 2400}, home_root=root)[
         "proactive_checkin_s"
-    ] == 600.0
+    ] == 1800.0
     for off_val in (0, -3, False, "off", "disabled", "none", "false"):
         assert assistant_home.update_triage_settings({"proactive_checkin_s": off_val}, home_root=root)[
             "proactive_checkin_s"
@@ -587,7 +587,7 @@ def test_triage_settings_read_update_clamp_clear_and_validation(tmp_path):
     raw.pop("triage", None)
     cfg_path.write_text(json.dumps({**raw, "triage": {"profile": "p1", "timeout_s": 9.0}}), encoding="utf-8")
     cleared = assistant_home.update_triage_settings({"profile": None, "timeout_s": ""}, home_root=root)
-    assert cleared == {"profile": "", "model": "", "timeout_s": 12.0, "proactive_checkin_s": 45.0}
+    assert cleared == {"profile": "", "model": "", "timeout_s": 12.0, "proactive_checkin_s": 180.0}
     assert "triage" not in json.loads(cfg_path.read_text(encoding="utf-8"))
 
     # Corrupt persisted values normalize safely on read.
@@ -599,7 +599,7 @@ def test_triage_settings_read_update_clamp_clear_and_validation(tmp_path):
         "profile": "",
         "model": "",
         "timeout_s": 12.0,
-        "proactive_checkin_s": 45.0,
+        "proactive_checkin_s": 180.0,
     }
 
     # Invalid update payloads raise ValueError without modifying assistant.json.

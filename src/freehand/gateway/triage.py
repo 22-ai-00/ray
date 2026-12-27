@@ -23,9 +23,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_TRIAGE_TIMEOUT_S = 12.0
 MIN_TRIAGE_TIMEOUT_S = 3.0
 MAX_TRIAGE_TIMEOUT_S = 45.0
-DEFAULT_PROACTIVE_CHECKIN_S = 45.0
+DEFAULT_PROACTIVE_CHECKIN_S = 180.0
 MIN_PROACTIVE_CHECKIN_S = 15.0
-MAX_PROACTIVE_CHECKIN_S = 600.0
+MAX_PROACTIVE_CHECKIN_S = 1800.0
+DEFAULT_PROACTIVE_CHECKIN_TIMEOUT_S = 8.0
+_PROACTIVE_CHECKIN_MIN_CHARS = 4
+_PROACTIVE_CHECKIN_MAX_CHARS = 160
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _FENCE_JSON_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
@@ -651,6 +654,55 @@ def is_natural_interrupt_request(text: str) -> bool:
     return False
 
 
+_UNCLOSED_THINK_RE = re.compile(r"<think\b.*\Z", re.DOTALL | re.IGNORECASE)
+_CHECKIN_OUTER_QUOTES = (
+    ('"', '"'),
+    ("'", "'"),
+    ("“", "”"),
+    ("‘", "’"),
+    ("「", "」"),
+    ("『", "』"),
+    ("`", "`"),
+)
+_QUOTED_SPAN_RE = re.compile(r'「([^「」]+)」|『([^『』]+)』|“([^“”]+)”|"([^"]+)"')
+_CHECKIN_BOILERPLATE_RE = re.compile(
+    r"(?:"
+    r"跟你说一声"
+    r"|还在推进\s*[（(]\s*约"
+    r"|还在跑\s*[（(]\s*约"
+    r"|还在整理分析中\s*[（(]\s*约"
+    r"|已(?:做|跑|执行)\s*\d+\s*步"
+    r"|这一步已(?:跑|运行|执行)"
+    r"|约\s*\d+\s*(?:分(?:\s*\d+\s*秒)?|分钟|秒)"
+    r"|quick\s+heads-?up"
+    r"|\b\d+\s*step(?:\(s\)|s)?\s+in\b"
+    r"|this\s+step\s+has\s+taken\s+~?\d+"
+    r")",
+    re.IGNORECASE,
+)
+_RAW_INTERNAL_TOOL_RE = re.compile(r"\b(?:apply_patch|view_image|request_user_input)\b", re.IGNORECASE)
+_RAW_CLI_FLAG_RE = re.compile(r"(?:^|\s)--?[A-Za-z][A-Za-z0-9_-]*(?:\s|$)")
+_TRUNCATED_ASCII_RE = re.compile(r"[A-Za-z0-9_./-]\s*(?:\.\.\.|…)")
+_THREE_EN_WORDS_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_.-]*(?:\s+[A-Za-z][A-Za-z0-9_.-]*){2,}\b")
+_EN_CMD_VERB_ARG_RE = re.compile(
+    r"\b(?:check|install|run|set|setup|configure|build|deploy|verify|inspect|sync|"
+    r"upload|download|fetch|clone|pull|push|test|read|write|edit|update|create|delete|"
+    r"remove|list|search|find|open|start|stop|restart|fix|debug|git|pytest|pip|uv|"
+    r"npm|curl|docker|bash|sh|ssh|scp|rsync|ls|cat|grep|rg|sed|awk)"
+    r"\s+[A-Za-z0-9_./-]+",
+    re.IGNORECASE,
+)
+_ASCII_TWO_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*\s+[A-Za-z][A-Za-z0-9_.-]*")
+_JSON_BRACE_RE = re.compile(r"\{[^{}]{0,200}\}")
+
+
+def _resolve_checkin_zh(active_turn_text: str, lang: str = "") -> bool:
+    norm_lang = i18n._normalize_override(lang) if lang else None
+    if norm_lang in i18n.SUPPORTED_LANGUAGES:
+        return norm_lang == "zh"
+    return _prefer_zh(active_turn_text)
+
+
 def build_proactive_checkin_message(
     active_turn_text: str,
     *,
@@ -661,52 +713,370 @@ def build_proactive_checkin_message(
     retrying: bool = False,
     tool_count: int = 0,
     lang: str = "",
+    checkin_index: int = 1,
 ) -> str:
-    """Build one concise, natural human check-in sentence for long-running active turns."""
-    norm_lang = i18n._normalize_override(lang) if lang else None
-    if norm_lang in i18n.SUPPORTED_LANGUAGES:
-        zh = norm_lang == "zh"
-    else:
-        zh = i18n.resolve_language() == "zh"
-
-    task_snip = _clip_line(asst_providers.redact_error_text(active_turn_text, limit=80), 36)
-    doing_snip = _clip_line(asst_providers.redact_error_text(doing, limit=80), 40)
-    tool_snip = _clip_line(asst_providers.redact_error_text(tool_name, limit=40), 28)
-    step_snip = doing_snip or tool_snip
-    n_tools = max(0, int(tool_count or 0))
-    dur_text = _format_duration_natural(elapsed_s, zh=zh)
-    step_dur = _format_duration_natural(step_elapsed_s, zh=zh) if float(step_elapsed_s or 0.0) >= 15.0 else ""
+    """Build one concise, natural fallback check-in without echoing prompts, tools, or exact timers."""
+    del tool_name, doing, tool_count
+    zh = _resolve_checkin_zh(active_turn_text, lang=lang)
+    is_second_or_stalled = (
+        int(checkin_index or 1) >= 2
+        or float(step_elapsed_s or 0.0) >= 180.0
+        or float(elapsed_s or 0.0) >= 600.0
+    )
 
     if zh:
-        task_part = f"「{task_snip}」" if task_snip else "手头这件任务"
         if retrying:
-            return f"跟你说一声，{task_part}还在跑（{dur_text}），刚碰上连接抖动在自动重试，一连上就继续。"
-        if step_snip:
-            step_detail = f"这一步已跑{step_dur}" if step_dur else (f"已做 {n_tools} 步" if n_tools > 0 else "")
-            extra = f"，{step_detail}" if step_detail else ""
-            return f"跟你说一声，{task_part}还在推进（{dur_text}），眼下正在「{step_snip}」{extra}，有结果马上发你。"
-        tool_part = f"，已跑 {n_tools} 步" if n_tools > 0 else ""
-        return f"跟你说一声，{task_part}还在整理分析中（{dur_text}{tool_part}），弄完立刻回你。"
+            return "接口刚抖了一下，正在重试，稍等一会儿，弄好马上发你。"
+        if is_second_or_stalled:
+            return "这一步比预期慢了点，还在盯着跑，有进展第一时间跟你说。"
+        return "这边还在继续处理，稍微花点时间，弄完马上发你。"
 
-    task_part = f'"{task_snip}"' if task_snip else "your task"
     if retrying:
+        return "Hit a quick connection hiccup — retrying now, I'll send it over as soon as it's ready."
+    if is_second_or_stalled:
         return (
-            f"Quick heads-up — still on {task_part} ({dur_text}), "
-            "retrying a connection hiccup and continuing once up."
+            "This part is taking a bit longer than usual — "
+            "still watching it run and I'll update you as soon as there's progress."
         )
-    if step_snip:
-        step_detail = (
-            f"this step has taken {step_dur}"
-            if step_dur
-            else (f"{n_tools} step(s) in" if n_tools > 0 else "")
-        )
-        extra = f" ({step_detail})" if step_detail else ""
-        return f'Quick heads-up — still moving on {task_part} ({dur_text}), currently on "{step_snip}"{extra}.'
-    tool_part = f", {n_tools} step(s) in" if n_tools > 0 else ""
-    return (
-        f"Quick heads-up — still working through {task_part} ({dur_text}{tool_part}); "
-        "I'll share the result once ready."
+    return "Still working on it — taking a little while, I'll send it over as soon as it's done."
+
+
+def _strip_checkin_wrappers(raw: str) -> str:
+    text = str(raw or "")
+    text = _THINK_BLOCK_RE.sub(" ", text)
+    if "</think>" in text.lower():
+        idx = text.lower().rfind("</think>")
+        text = text[idx + len("</think>") :]
+    text = _UNCLOSED_THINK_RE.sub(" ", text)
+    text = _FENCE_BLOCK_RE.sub(
+        lambda m: re.sub(r"^(?:```|~~~)[^\n]*\n?|\n?(?:```|~~~)\s*$", "", m.group(0)),
+        text,
     )
+    text = " ".join(text.split())
+    changed = True
+    while changed and len(text) >= 2:
+        changed = False
+        for left, right in _CHECKIN_OUTER_QUOTES:
+            if text.startswith(left) and text.endswith(right):
+                text = text[len(left) : len(text) - len(right)].strip()
+                changed = True
+                break
+    return text
+
+
+def _echoes_active_turn(candidate: str, active_turn_text: str) -> bool:
+    turn_norm = " ".join(str(active_turn_text or "").split()).lower()
+    if not turn_norm:
+        return False
+    cand_norm = " ".join(str(candidate or "").split()).lower()
+    for match in _QUOTED_SPAN_RE.finditer(candidate):
+        span = next((g for g in match.groups() if g), "")
+        span_clean = " ".join(span.split()).strip(" ….。!！?？,，").lower()
+        if len(span_clean) >= 5 and span_clean in turn_norm:
+            return True
+    if _CJK_RE.search(turn_norm):
+        if len(turn_norm) >= 6 and turn_norm in cand_norm:
+            return True
+        if len(turn_norm) >= 12 and turn_norm[:12] in cand_norm:
+            return True
+        for i in range(0, max(0, len(turn_norm) - 13)):
+            if turn_norm[i : i + 14] in cand_norm:
+                return True
+        return False
+    if len(turn_norm) >= 12 and turn_norm in cand_norm:
+        return True
+    if len(turn_norm) >= 24 and turn_norm[:24] in cand_norm:
+        return True
+    turn_words = re.findall(r"[a-z0-9_'-]+", turn_norm)
+    cand_words_str = " ".join(re.findall(r"[a-z0-9_'-]+", cand_norm))
+    if 3 <= len(turn_words) <= 4:
+        phrase = " ".join(turn_words)
+        if phrase and phrase in cand_words_str:
+            return True
+    elif len(turn_words) >= 5:
+        for i in range(0, len(turn_words) - 4):
+            phrase = " ".join(turn_words[i : i + 5])
+            if phrase in cand_words_str:
+                return True
+    return False
+
+
+def _contains_raw_tool_paste(
+    candidate: str,
+    *,
+    zh: bool,
+    doing: str = "",
+    recent_steps: list[str] | None = None,
+) -> bool:
+    if _RAW_INTERNAL_TOOL_RE.search(candidate) or _RAW_CLI_FLAG_RE.search(candidate):
+        return True
+    raw_sources = [str(doing or "")] + [str(s or "") for s in (recent_steps or [])]
+    cand_low = candidate.lower()
+    if zh:
+        if _TRUNCATED_ASCII_RE.search(candidate):
+            return True
+        if _THREE_EN_WORDS_RE.search(candidate):
+            return True
+        if _EN_CMD_VERB_ARG_RE.search(candidate):
+            return True
+        for src in raw_sources:
+            for m in _ASCII_TWO_WORD_RE.finditer(src):
+                phrase = " ".join(m.group(0).split()).lower()
+                if len(phrase) >= 5 and phrase in cand_low:
+                    return True
+        return False
+
+    norm_sources = [" ".join(s.split()).lower() for s in raw_sources if str(s or "").strip()]
+    for match in re.finditer(r"([A-Za-z0-9_./-](?:[A-Za-z0-9_./\s-]{4,}))(?:\.\.\.|…)", candidate):
+        frag = " ".join(match.group(1).split()).lower()
+        if len(frag) >= 6 and any(frag in src for src in norm_sources):
+            return True
+    for match in _QUOTED_SPAN_RE.finditer(candidate):
+        span = next((g for g in match.groups() if g), "")
+        span_clean = " ".join(span.split()).strip(" ….。").lower()
+        if len(span_clean) >= 12 and any(span_clean in src for src in norm_sources):
+            return True
+    return False
+
+
+def _sanitize_proactive_checkin_output(
+    raw: str,
+    *,
+    zh: bool,
+    active_turn_text: str = "",
+    doing: str = "",
+    recent_steps: list[str] | None = None,
+) -> str:
+    cleaned = _strip_checkin_wrappers(raw)
+    if not cleaned or len(cleaned) < _PROACTIVE_CHECKIN_MIN_CHARS or len(cleaned) > _PROACTIVE_CHECKIN_MAX_CHARS:
+        return ""
+    if cleaned.startswith("{") or cleaned.endswith("}") or '"route"' in cleaned.lower():
+        return ""
+    if _JSON_BRACE_RE.search(cleaned):
+        return ""
+    if asst_providers.redact_error_text(cleaned, limit=_PROACTIVE_CHECKIN_MAX_CHARS + 40) != cleaned:
+        return ""
+    if zh and not _CJK_RE.search(cleaned):
+        return ""
+    if not zh and _CJK_RE.search(cleaned):
+        return ""
+    if _CHECKIN_BOILERPLATE_RE.search(cleaned):
+        return ""
+    if _echoes_active_turn(cleaned, active_turn_text):
+        return ""
+    if _contains_raw_tool_paste(cleaned, zh=zh, doing=doing, recent_steps=recent_steps):
+        return ""
+    return cleaned
+
+
+def _build_proactive_checkin_prompts(
+    active_turn_text: str,
+    *,
+    zh: bool,
+    elapsed_s: float = 0.0,
+    step_elapsed_s: float = 0.0,
+    tool_name: str = "",
+    doing: str = "",
+    retrying: bool = False,
+    recent_steps: list[str] | None = None,
+    reasoning_summary: str = "",
+    persona_cue: str = "",
+    checkin_index: int = 1,
+) -> tuple[str, str]:
+    turn_clip = _clip_line(asst_providers.redact_error_text(active_turn_text, limit=300), 260)
+    doing_clip = _clip_line(asst_providers.redact_error_text(doing, limit=120), 100)
+    tool_clip = _clip_line(asst_providers.redact_error_text(tool_name, limit=40), 32)
+    reason_clip = _clip_line(asst_providers.redact_error_text(reasoning_summary, limit=220), 180)
+    persona_clip = asst_providers.redact_error_text(persona_cue, limit=400) if str(persona_cue or "").strip() else ""
+    steps_clip = [
+        _clip_line(asst_providers.redact_error_text(str(s), limit=120), 100)
+        for s in (recent_steps or [])[-4:]
+        if str(s or "").strip()
+    ]
+    is_second = (
+        int(checkin_index or 1) >= 2
+        or float(step_elapsed_s or 0.0) >= 180.0
+        or float(elapsed_s or 0.0) >= 600.0
+    )
+
+    if zh:
+        sys_parts = ["你在替 Ray 给正在等待任务结果的主人发一句简短、自然的进度报平安。"]
+        if persona_clip:
+            sys_parts.append(f"人设与语气参考：\n{persona_clip}")
+        sys_parts.append(
+            "硬性要求：\n"
+            "- 只输出 1 句简短、口语、像真人同事一样的中文纯文本（不超过 160 字），不要 markdown、引号、<think> 或列表。\n"
+            "- 用日常语言概括当前具体在忙什么，并顺带安抚一句弄好马上发你。\n"
+            "- 严禁复述或引用用户原话（聊天软件自带引用头）。\n"
+            "- 严禁在中文里夹杂原始或截断的英文工具描述/命令（如 Check if ZSpace...、Install rclone...、pytest -q）；"
+            "只保留必要的专有工具名（如 rclone、pytest）并用自然中文说明动作。\n"
+            "- 严禁客服/机器人模板词：跟你说一声、还在推进（约、已做 N 步、这一步已跑，也不要报精确的“约 X 分 Y 秒”。\n"
+            "示例：\n"
+            "- 常规：正在帮你装 rclone 和配极空间同步工具，弄好马上发你。\n"
+            "- 重试：接口刚抖了一下，正在重试，稍等一会儿，弄好马上发你。\n"
+            "- 慢/第二次：这一步比预期慢了点，还在盯着跑，有进展第一时间跟你说。"
+        )
+        stage = "连接重试中" if retrying else ("第二次提醒/步骤较慢" if is_second else "第一次进度提醒")
+        lines = [
+            f"状态阶段：{stage}",
+            f"用户原始需求（仅供理解上下文，严禁复述或引用）：{turn_clip or '（无）'}",
+        ]
+        if doing_clip or tool_clip:
+            lines.append(f"当前动作：{doing_clip or tool_clip}")
+        if steps_clip:
+            lines.append("最近步骤：" + " | ".join(steps_clip))
+        if reason_clip:
+            lines.append(f"思考摘要：{reason_clip}")
+        return "\n\n".join(sys_parts), "\n".join(lines)
+
+    sys_parts = ["You are writing one short, natural progress check-in from Ray to a user waiting on a long task."]
+    if persona_clip:
+        sys_parts.append(f"Persona & tone cue:\n{persona_clip}")
+    sys_parts.append(
+        "Strict rules:\n"
+        "- Output ONLY 1 short, casual, everyday English sentence in plain text (max 160 chars). "
+        "No markdown, no outer quotes, no <think>, no bullet points.\n"
+        "- Briefly summarize what concrete work is happening right now and reassure them you'll send it when done.\n"
+        "- NEVER quote or repeat the user's original message (the chat app already renders a reply quote header).\n"
+        "- NEVER paste raw tool names, CLI flags, or truncated step descriptions (e.g. Check if..., --flag).\n"
+        "- NEVER use robotic boilerplate ('Quick heads-up', 'step(s) in', 'this step has taken', exact timers).\n"
+        "Examples:\n"
+        "- Normal: Still setting up rclone and the backup script — I'll send it over as soon as it's ready.\n"
+        "- Retrying: Hit a quick connection hiccup — retrying now, I'll send it over as soon as it's ready.\n"
+        "- Slow/second: This part is taking a bit longer than usual — still watching it run and will update you soon."
+    )
+    stage = "retrying connection" if retrying else ("second/stalled check-in" if is_second else "first check-in")
+    lines = [
+        f"Stage: {stage}",
+        f"Original request (context only — DO NOT repeat or quote): {turn_clip or '(none)'}",
+    ]
+    if doing_clip or tool_clip:
+        lines.append(f"Current action: {doing_clip or tool_clip}")
+    if steps_clip:
+        lines.append("Recent steps: " + " | ".join(steps_clip))
+    if reason_clip:
+        lines.append(f"Thought summary: {reason_clip}")
+    return "\n\n".join(sys_parts), "\n".join(lines)
+
+
+def generate_proactive_checkin_message(
+    controller: Any,
+    active_turn_text: str,
+    *,
+    elapsed_s: float = 0.0,
+    step_elapsed_s: float = 0.0,
+    tool_name: str = "",
+    doing: str = "",
+    retrying: bool = False,
+    tool_count: int = 0,
+    recent_steps: list[str] | None = None,
+    reasoning_summary: str = "",
+    persona_cue: str | None = None,
+    triage_config: dict[str, Any] | None = None,
+    timeout_s: float | None = None,
+    lang: str = "",
+    checkin_index: int = 1,
+    runner: Callable[[str], str] | None = None,
+) -> str:
+    """Generate one natural proactive check-in via the fast triage model, falling back cleanly on failure."""
+    zh = _resolve_checkin_zh(active_turn_text, lang=lang)
+    eff_lang = "zh" if zh else "en"
+    fallback = build_proactive_checkin_message(
+        active_turn_text,
+        elapsed_s=elapsed_s,
+        step_elapsed_s=step_elapsed_s,
+        tool_name=tool_name,
+        doing=doing,
+        retrying=retrying,
+        tool_count=tool_count,
+        lang=eff_lang,
+        checkin_index=checkin_index,
+    )
+    eff_triage_cfg = _normalize_triage_config(triage_config) if triage_config is not None else load_triage_config()
+    cfg_cap = min(float(eff_triage_cfg["timeout_s"]), DEFAULT_PROACTIVE_CHECKIN_TIMEOUT_S)
+    if timeout_s is not None:
+        total_budget_s = max(0.05, min(float(timeout_s), cfg_cap))
+    else:
+        total_budget_s = max(0.05, cfg_cap)
+
+    eff_persona = load_persona_cue() if persona_cue is None else str(persona_cue)
+    sys_prompt, user_prompt = _build_proactive_checkin_prompts(
+        active_turn_text,
+        zh=zh,
+        elapsed_s=elapsed_s,
+        step_elapsed_s=step_elapsed_s,
+        tool_name=tool_name,
+        doing=doing,
+        retrying=retrying,
+        recent_steps=recent_steps,
+        reasoning_summary=reasoning_summary,
+        persona_cue=eff_persona,
+        checkin_index=checkin_index,
+    )
+
+    if runner is not None:
+        reply_text, _reasoning, _kind = _invoke_single_text_call(
+            sys_prompt,
+            user_prompt,
+            cfg=None,
+            timeout_s=total_budget_s,
+            runner=runner,
+        )
+        if reply_text is None:
+            return fallback
+        cleaned = _sanitize_proactive_checkin_output(
+            reply_text,
+            zh=zh,
+            active_turn_text=active_turn_text,
+            doing=doing,
+            recent_steps=recent_steps,
+        )
+        if not cleaned:
+            _log_triage_failure("checkin_rejected", cfg={"provider": "runner", "model": "custom"})
+            return fallback
+        return cleaned
+
+    attempts = _resolve_triage_attempts(controller, eff_triage_cfg)
+    if not attempts:
+        return fallback
+
+    started = time.monotonic()
+    for idx, (label, cfg) in enumerate(attempts):
+        is_last = idx == len(attempts) - 1
+        remaining = total_budget_s - (time.monotonic() - started)
+        if remaining <= 0.15:
+            break
+        if not is_last:
+            share = 0.5 if total_budget_s < 5.0 else 0.6
+            call_budget = max(0.05, min(remaining, total_budget_s * share))
+        else:
+            call_budget = max(0.05, remaining)
+        reply_text, _reasoning, kind = _invoke_single_text_call(
+            sys_prompt,
+            user_prompt,
+            cfg=cfg,
+            timeout_s=call_budget,
+        )
+        if reply_text is not None:
+            cleaned = _sanitize_proactive_checkin_output(
+                reply_text,
+                zh=zh,
+                active_turn_text=active_turn_text,
+                doing=doing,
+                recent_steps=recent_steps,
+            )
+            if cleaned:
+                return cleaned
+            kind = "checkin_rejected"
+            _log_triage_failure(kind, cfg=cfg, elapsed_ms=(time.monotonic() - started) * 1000.0)
+        if not is_last:
+            _log_triage_failure(
+                "fast_fallback",
+                cfg=cfg,
+                detail=f"{label} check-in failed ({kind}); retrying main model",
+                elapsed_ms=(time.monotonic() - started) * 1000.0,
+            )
+    return fallback
 
 
 def _normalize_active_workers(active_workers: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -851,8 +1221,6 @@ def _describe_live_progress(
         step_snip = doing_label
     elif reason_snip:
         step_snip = reason_snip
-    elif active_tool_count > 0:
-        step_snip = f"第 {active_tool_count} 步工具操作" if zh else f"tool step #{active_tool_count}"
     else:
         step_snip = ""
 
@@ -882,7 +1250,7 @@ def build_live_status_reply(
     zh = _prefer_zh(incoming_text)
     eff_prev = previous_reply or _extract_last_assistant_reply(recent_conversation)
     workers = _normalize_active_workers(active_workers)
-    task_snip, step_snip, dur_text = _describe_live_progress(
+    _task_snip, step_snip, dur_text = _describe_live_progress(
         zh=zh,
         active_turn_text=active_turn_text,
         active_doing=active_doing,
@@ -892,44 +1260,27 @@ def build_live_status_reply(
         elapsed_s=elapsed_s,
         retrying=retrying,
     )
-    n_tools = max(0, int(active_tool_count or 0))
     if workers:
         workers_clause = _format_workers_clause(workers, zh=zh)
         if zh:
-            tool_part = f"已执行 {n_tools} 步，" if n_tools > 0 else ""
             if retrying:
-                fg = f"前台「{task_snip}」刚在重试模型连接（{dur_text}）" if task_snip else (
-                    f"前台任务刚在重试模型连接（{dur_text}）"
-                )
-            elif task_snip and step_snip:
-                fg = f"前台在跑「{task_snip}」（到「{step_snip}」，{tool_part}{dur_text}）"
-            elif task_snip:
-                fg = f"前台在处理「{task_snip}」（{tool_part}{dur_text}）"
+                fg = f"前台刚在重试模型连接（{dur_text}）"
             elif step_snip:
-                fg = f"前台正在「{step_snip}」（{tool_part}{dur_text}）"
+                fg = f"前台正在「{step_snip}」（{dur_text}）"
             else:
-                fg = f"前台正在跟进上一条任务（{tool_part}{dur_text}）"
+                fg = f"前台还在处理当前任务（{dur_text}）"
             candidates = [
                 f"{fg}，后台还有{workers_clause}在推进，有结果马上发你。",
                 f"{fg}；同时后台跑着{workers_clause}，完事一并回传。",
             ]
             return _pick_non_repeating(candidates, eff_prev)
 
-        tool_part = f"{n_tools} tool step(s), " if n_tools > 0 else ""
         if retrying:
-            fg = (
-                f'up front I\'m retrying the connection for "{task_snip}" ({dur_text})'
-                if task_snip
-                else f"up front I'm retrying the model connection ({dur_text})"
-            )
-        elif task_snip and step_snip:
-            fg = f'up front I\'m on "{task_snip}" at "{step_snip}" ({tool_part}{dur_text})'
-        elif task_snip:
-            fg = f'up front I\'m working on "{task_snip}" ({tool_part}{dur_text})'
+            fg = f"up front I'm retrying the model connection ({dur_text})"
         elif step_snip:
-            fg = f'up front I\'m at "{step_snip}" ({tool_part}{dur_text})'
+            fg = f'up front I\'m at "{step_snip}" ({dur_text})'
         else:
-            fg = f"up front I'm wrapping up your previous task ({tool_part}{dur_text})"
+            fg = f"up front I'm wrapping up your previous task ({dur_text})"
         candidates = [
             f"{fg}, and in the background {workers_clause} are still going — I'll update you once they land.",
             (
@@ -940,66 +1291,41 @@ def build_live_status_reply(
         return _pick_non_repeating(candidates, eff_prev)
 
     if zh:
-        tool_part = f"已执行 {n_tools} 步，" if n_tools > 0 else ""
         if retrying:
-            task_part = f"「{task_snip}」" if task_snip else "当前任务"
             candidates = [
-                f"正在跑{task_part}，刚卡在重试模型连接（{dur_text}），连上就继续推进。",
-                f"还在处理{task_part}，目前在自动重试连接（{tool_part}{dur_text}），一恢复就会把结果发你。",
-            ]
-        elif task_snip and step_snip:
-            candidates = [
-                f"正在处理「{task_snip}」，眼下在「{step_snip}」（{tool_part}{dur_text}），做好就发你。",
-                f"还在忙「{task_snip}」呢，刚推进到「{step_snip}」，{tool_part}跑了{dur_text}，完事立刻回传。",
-                f"目前在做「{task_snip}」——当前步骤：「{step_snip}」（{dur_text}），有结果马上告诉你。",
-            ]
-        elif task_snip:
-            candidates = [
-                f"正在分析处理「{task_snip}」（{tool_part}{dur_text}），做好就发你。",
-                f"还在推「{task_snip}」呢，目前刚{dur_text}，一有进展马上回你。",
+                f"刚碰上连接抖动，正在重试模型连接（{dur_text}），连上就继续推进。",
+                f"目前在自动重试连接（{dur_text}），一恢复就会把结果发你。",
             ]
         elif step_snip:
             candidates = [
-                f"眼下正在「{step_snip}」（{tool_part}{dur_text}），跑完立刻告诉你。",
-                f"正在推进中，当前步骤是「{step_snip}」（{dur_text}），好了一并回传。",
+                f"眼下正在「{step_snip}」（{dur_text}），跑完立刻告诉你。",
+                f"还在忙着呢，刚推进到「{step_snip}」（{dur_text}），完事立刻回传。",
+                f"正在推进中，当前步骤是「{step_snip}」（{dur_text}），有结果马上发你。",
             ]
         else:
             candidates = [
-                f"正在处理上一条任务（{tool_part}{dur_text}），还在分析中，好了一定第一时间发你。",
-                f"刚在跟进你上一条请求（{dur_text}），还没停下，完成后马上告诉你。",
+                f"还在处理中（{dur_text}），弄完第一时间发你。",
+                f"正在跟进你上一条请求（{dur_text}），还没停下，完成后马上告诉你。",
+                f"手头还在分析收尾（{dur_text}），好了一定马上回你。",
             ]
         return _pick_non_repeating(candidates, eff_prev)
 
-    tool_part = f"{n_tools} tool step(s) so far, " if n_tools > 0 else ""
     if retrying:
-        task_part = f'"{task_snip}"' if task_snip else "your task"
         candidates = [
-            f"Working on {task_part} — currently retrying the model connection ({dur_text}). "
-            "I'll continue as soon as it reconnects.",
-            f"Still on {task_part}, hitting a temporary connection retry ({tool_part}{dur_text}). "
-            "I'll report back right after it recovers.",
-        ]
-    elif task_snip and step_snip:
-        candidates = [
-            f'Working on "{task_snip}" — currently at "{step_snip}" ({tool_part}{dur_text}). '
-            "I'll send the result once it's ready.",
-            f'Still on "{task_snip}"; latest step is "{step_snip}" ({tool_part}{dur_text}). '
-            "I'll update you as soon as it finishes.",
-        ]
-    elif task_snip:
-        candidates = [
-            f'Analyzing "{task_snip}" right now ({tool_part}{dur_text}). I\'ll share the result once done.',
-            f'Still working through "{task_snip}" ({dur_text}). I\'ll reply right away when it wraps up.',
+            f"Currently retrying the model connection ({dur_text}) — I'll continue as soon as it reconnects.",
+            f"Hitting a temporary connection retry ({dur_text}) — I'll report back right after it recovers.",
         ]
     elif step_snip:
         candidates = [
-            f'Currently at "{step_snip}" ({tool_part}{dur_text}). I\'ll report back as soon as it\'s done.',
-            f'Still in progress — latest step: "{step_snip}" ({dur_text}).',
+            f'Currently at "{step_snip}" ({dur_text}). I\'ll report back as soon as it\'s done.',
+            f'Still in progress — latest step is "{step_snip}" ({dur_text}). I\'ll update you once it finishes.',
+            f'Working through "{step_snip}" right now ({dur_text}) — I\'ll share the result once ready.',
         ]
     else:
         candidates = [
-            f"Still working on your previous task ({tool_part}{dur_text}). I'll let you know as soon as it finishes.",
-            f"Currently processing your previous request ({dur_text}) — I'll send the result once ready.",
+            f"Still working on your previous request ({dur_text}). I'll let you know as soon as it finishes.",
+            f"Currently wrapping things up ({dur_text}) — I'll send the result once ready.",
+            f"Still in progress ({dur_text}) — I'll ping you right away when it's done.",
         ]
     return _pick_non_repeating(candidates, eff_prev)
 
@@ -1710,22 +2036,22 @@ def _resolve_triage_attempts(
     return [("main", base_cfg)] if base_cfg else []
 
 
-def _invoke_single_triage_call(
+def _invoke_single_text_call(
     sys_prompt: str,
     user_prompt: str,
     *,
     cfg: dict[str, Any] | None,
     timeout_s: float,
     runner: Callable[[str], str] | None = None,
-) -> tuple[dict[str, str] | None, str]:
-    """Run one bounded zero-tool side-channel call and return `(parsed, failure_kind)`."""
+) -> tuple[str | None, str, str]:
+    """Run one bounded zero-tool side-channel call and return `(reply_text, reasoning_text, failure_kind)`."""
     eff_timeout_s = max(0.05, float(timeout_s))
     is_bridge = bool(runner is None and cfg is not None and _is_subscription_bridge(cfg))
     acquired_bridge = False
     if is_bridge:
         if not _BRIDGE_TRIAGE_SEM.acquire(blocking=False):
             _log_triage_failure("bridge_busy", cfg=cfg)
-            return None, "bridge_busy"
+            return None, "", "bridge_busy"
         acquired_bridge = True
 
     done = threading.Event()
@@ -1784,17 +2110,39 @@ def _invoke_single_triage_call(
             with contextlib.suppress(Exception):
                 agent.cancel()
         _log_triage_failure("timeout", cfg=cfg, elapsed_ms=(time.monotonic() - t0) * 1000.0)
-        return None, "timeout"
+        return None, "", "timeout"
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     if result_box[0] is None:
         _log_triage_failure("provider_error", cfg=cfg, detail=err_box[0], elapsed_ms=elapsed_ms)
-        return None, "provider_error"
-    parsed = _parse_triage_json(result_box[0])
-    if parsed is None and reasoning_box[0]:
-        parsed = _parse_triage_json(reasoning_box[0])
+        return None, "", "provider_error"
+    return result_box[0], reasoning_box[0], ""
+
+
+def _invoke_single_triage_call(
+    sys_prompt: str,
+    user_prompt: str,
+    *,
+    cfg: dict[str, Any] | None,
+    timeout_s: float,
+    runner: Callable[[str], str] | None = None,
+) -> tuple[dict[str, str] | None, str]:
+    """Run one bounded zero-tool triage call and parse JSON from reply or reasoning text."""
+    t0 = time.monotonic()
+    reply_text, reasoning_text, failure_kind = _invoke_single_text_call(
+        sys_prompt,
+        user_prompt,
+        cfg=cfg,
+        timeout_s=timeout_s,
+        runner=runner,
+    )
+    if reply_text is None:
+        return None, failure_kind
+    parsed = _parse_triage_json(reply_text)
+    if parsed is None and reasoning_text:
+        parsed = _parse_triage_json(reasoning_text)
     if parsed is None:
-        kind = "empty_reply" if not (result_box[0].strip() or reasoning_box[0].strip()) else "parse_failed"
-        _log_triage_failure(kind, cfg=cfg, elapsed_ms=elapsed_ms)
+        kind = "empty_reply" if not (reply_text.strip() or reasoning_text.strip()) else "parse_failed"
+        _log_triage_failure(kind, cfg=cfg, elapsed_ms=(time.monotonic() - t0) * 1000.0)
         return None, kind
     return parsed, ""
 
