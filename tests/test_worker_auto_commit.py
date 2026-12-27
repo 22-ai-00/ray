@@ -1,12 +1,16 @@
 """Tests for automatic AssistantHome Git checkpoints on background worker completion."""
 from __future__ import annotations
 
+import contextlib
 import json
+import queue
 import sqlite3
 import subprocess
 import threading
 import time
 from pathlib import Path
+
+import pytest
 
 from fake_providers import FakeChat
 from freehand import server, session
@@ -136,6 +140,22 @@ def test_commit_turn_subject_prefix_extra_meta_and_bootstrap_guard(tmp_path):
     assert spoof["subject"].startswith("turn n/a:")
     veto = home.veto_last_turn()
     assert veto["ok"] is True
+
+    # Truncation-spoof prefix must also be neutralized after [:48].rstrip(":").strip().
+    home.memory_path.write_text("# MEMORY\n- third item\n", encoding="utf-8")
+    trunc_spoof = home.commit_turn(reason="worker:completed", subject_prefix="bootstrap " + ":" * 45 + "x")
+    assert trunc_spoof["committed"] is True
+    assert not trunc_spoof["subject"].lower().startswith("bootstrap:")
+    assert trunc_spoof["subject"].startswith("turn n/a:")
+    assert home.history(limit=1)[0]["is_bootstrap"] is False
+    assert home.veto_last_turn()["ok"] is True
+
+    # reason="bootstrap" alone must never forge a protected commit.
+    home.memory_path.write_text("# MEMORY\n- fourth item\n", encoding="utf-8")
+    reason_spoof = home.commit_turn(reason="bootstrap", subject_prefix="worker w-spoof")
+    assert reason_spoof["committed"] is True
+    assert home.history(limit=1)[0]["is_bootstrap"] is False
+    assert home.veto_last_turn()["ok"] is True
 
 
 def test_completed_worker_auto_commits_managed_edits_excludes_secrets_and_vetos_cleanly(tmp_path):
@@ -338,11 +358,13 @@ def test_uninitialized_standalone_db_dir_is_never_bootstrapped(tmp_path):
     wm = workers_mod.WorkerManager(hub=None, db_path=db_path)
     try:
         now = time.time()
-        with wm._connect() as conn:
+        with contextlib.closing(wm._connect()) as conn:
             with conn:
                 conn.execute(
                     """
-                    INSERT INTO workers (id, title, prompt, cwd, session_id, status, handback, created_at, run_generation)
+                    INSERT INTO workers (
+                        id, title, prompt, cwd, session_id, status, handback, created_at, run_generation
+                    )
                     VALUES ('w-solo1', 'solo', 'p', ?, '', 'running', 'never', ?, 1)
                     """,
                     (str(standalone_dir), now),
@@ -492,11 +514,13 @@ def test_concurrent_cancel_and_send_wait_for_in_flight_commit_without_dropping_h
     wm = workers_mod.WorkerManager(hub=_DummyHub(), db_path=home.root / "workers.sqlite")
     try:
         now = time.time()
-        with wm._connect() as conn:
+        with contextlib.closing(wm._connect()) as conn:
             with conn:
                 conn.executemany(
                     """
-                    INSERT INTO workers (id, title, prompt, cwd, session_id, status, handback, created_at, run_generation)
+                    INSERT INTO workers (
+                        id, title, prompt, cwd, session_id, status, handback, created_at, run_generation
+                    )
                     VALUES (?, ?, 'p', ?, '', 'running', 'never', ?, 1)
                     """,
                     [
@@ -574,11 +598,13 @@ def test_git_error_does_not_break_worker_finalization_or_hooks(tmp_path, monkeyp
 
     wm = workers_mod.WorkerManager(hub=None, db_path=home.root / "workers.sqlite")
     try:
-        with wm._connect() as conn:
+        with contextlib.closing(wm._connect()) as conn:
             with conn:
                 conn.execute(
                     """
-                    INSERT INTO workers (id, title, prompt, cwd, session_id, status, handback, created_at, run_generation)
+                    INSERT INTO workers (
+                        id, title, prompt, cwd, session_id, status, handback, created_at, run_generation
+                    )
                     VALUES ('w-giterr', 'giterr', 'p', ?, '', 'running', 'never', ?, 1)
                     """,
                     (str(tmp_path), time.time()),
@@ -693,3 +719,182 @@ def test_resumed_worker_generation2_creates_separate_checkpoint_and_veto_granula
         httpd.shutdown()
         httpd.server_close()
         srv.close()
+
+
+def test_cancel_requested_before_finalize_blocks_commit_and_marks_canceled(tmp_path):
+    home = AssistantHome(tmp_path / "cancel-home")
+    home.bootstrap()
+    home.memory_path.write_text(home.memory_path.read_text(encoding="utf-8") + "- cancel race\n", encoding="utf-8")
+    base_commits = len(home.history(limit=10))
+
+    class _DummyCtrl:
+        def __init__(self, d: Path) -> None:
+            self.dir = d
+            self.lock = threading.RLock()
+            self.listeners: list = []
+            self.busy = False
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _DummyHub:
+        controllers: dict = {}
+
+    wm = workers_mod.WorkerManager(hub=_DummyHub(), db_path=home.root / "workers.sqlite")
+    try:
+        now = time.time()
+        with contextlib.closing(wm._connect()) as conn:
+            with conn:
+                conn.executemany(
+                    """
+                    INSERT INTO workers (
+                        id, title, prompt, cwd, session_id, status, handback, created_at, run_generation
+                    )
+                    VALUES (?, ?, 'p', ?, '', 'running', 'never', ?, 1)
+                    """,
+                    [
+                        ("w-fin-cancel", "fin-cancel", str(tmp_path), now),
+                        ("w-watch-cancel", "watch-cancel", str(tmp_path), now),
+                    ],
+                )
+
+        # 1. Direct _finalize_worker("completed") honors _cancel_requested and skips auto-commit.
+        hook_direct: list[str] = []
+        wm.register_finalize_hook("w-fin-cancel", lambda rec: hook_direct.append(rec["status"]))
+        with wm._lock:
+            wm._cancel_requested.add("w-fin-cancel")
+        assert wm._finalize_worker("w-fin-cancel", 1, "completed", "done", "") is True
+        assert wm.get_worker("w-fin-cancel")["status"] == "canceled"
+        assert hook_direct == ["canceled"]
+        assert "w-fin-cancel" not in wm._cancel_requested
+        assert len(home.history(limit=10)) == base_commits
+
+        # 2. _watch_worker receiving turn_end("replied") + idle honors _cancel_requested and skips commit.
+        hook_watch: list[str] = []
+        wm.register_finalize_hook("w-watch-cancel", lambda rec: hook_watch.append(rec["status"]))
+        inbox: queue.Queue[dict] = queue.Queue()
+        ctrl = _DummyCtrl(tmp_path / "sess-watch")
+        ctrl.dir.mkdir()
+        inbox.put({"type": "text", "delta": "almost done"})
+        inbox.put({"type": "turn_end", "status": "replied", "summary": ""})
+        inbox.put({"type": "idle"})
+        with wm._lock:
+            wm._active_watchers.add("w-watch-cancel")
+            wm._cancel_requested.add("w-watch-cancel")
+        wm._watch_worker("w-watch-cancel", 1, ctrl, inbox)
+        assert wm.get_worker("w-watch-cancel")["status"] == "canceled"
+        assert hook_watch == ["canceled"]
+        assert "w-watch-cancel" not in wm._cancel_requested
+        assert len(home.history(limit=10)) == base_commits
+    finally:
+        wm.shutdown()
+
+
+def test_finalize_wait_timeout_raises_without_clobbering_state_or_leaking_event(tmp_path, monkeypatch):
+    home = AssistantHome(tmp_path / "timeout-home")
+    home.bootstrap()
+    home.memory_path.write_text(home.memory_path.read_text(encoding="utf-8") + "- slow commit\n", encoding="utf-8")
+
+    commit_entered = threading.Event()
+    commit_release = threading.Event()
+    orig_commit_turn = AssistantHome.commit_turn
+
+    def slow_commit(self, *args, **kwargs):
+        commit_entered.set()
+        commit_release.wait(timeout=10.0)
+        return orig_commit_turn(self, *args, **kwargs)
+
+    monkeypatch.setattr(AssistantHome, "commit_turn", slow_commit)
+    monkeypatch.setattr(workers_mod, "_FINALIZE_WAIT_TIMEOUT_S", 0.08)
+
+    wm = workers_mod.WorkerManager(hub=None, db_path=home.root / "workers.sqlite")
+    try:
+        with contextlib.closing(wm._connect()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO workers (
+                        id, title, prompt, cwd, session_id, status, handback, created_at, run_generation
+                    )
+                    VALUES ('w-timeout', 'timeout', 'p', ?, '', 'running', 'never', ?, 1)
+                    """,
+                    (str(tmp_path), time.time()),
+                )
+
+        fin_res: list[bool] = []
+        t_fin = threading.Thread(
+            target=lambda: fin_res.append(wm._finalize_worker("w-timeout", 1, "completed", "ok", "")),
+        )
+        t_fin.start()
+        assert commit_entered.wait(timeout=5.0)
+
+        with pytest.raises(workers_mod.WorkerError, match="Timed out"):
+            wm.send("w-timeout", "too early")
+        with pytest.raises(workers_mod.WorkerError, match="Timed out"):
+            wm.cancel("w-timeout")
+        assert wm._finalize_worker("w-timeout", 1, "canceled", "", "late cancel") is False
+
+        commit_release.set()
+        t_fin.join(timeout=5.0)
+        assert fin_res == [True]
+        assert wm.get_worker("w-timeout")["status"] == "completed"
+        assert "w-timeout" not in wm._finalizing_events
+        assert home.history(limit=5)[0]["subject"].startswith("worker w-timeout:")
+    finally:
+        commit_release.set()
+        wm.shutdown()
+
+
+def test_send_waits_for_active_watcher_before_finalization_instead_of_clobbering_gen1(tmp_path, monkeypatch):
+    home = AssistantHome(tmp_path / "watcher-home")
+    home.bootstrap()
+    home.memory_path.write_text(home.memory_path.read_text(encoding="utf-8") + "- gen1 edit\n", encoding="utf-8")
+
+    class _IdleCtrl:
+        busy = False
+
+    class _DummyHub:
+        def controller(self, _sid):
+            return _IdleCtrl()
+
+    wm = workers_mod.WorkerManager(hub=_DummyHub(), db_path=home.root / "workers.sqlite")
+    monkeypatch.setattr(wm, "_drain_queue", lambda: 0)
+    try:
+        with contextlib.closing(wm._connect()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO workers (
+                        id, title, prompt, cwd, session_id, status, handback, created_at, run_generation
+                    )
+                    VALUES ('w-watch-gap', 'watch-gap', 'p', ?, 's-gap', 'running', 'never', ?, 1)
+                    """,
+                    (str(tmp_path), time.time()),
+                )
+
+        hook_statuses: list[str] = []
+        wm.register_finalize_hook("w-watch-gap", lambda rec: hook_statuses.append(rec["status"]))
+        with wm._lock:
+            wm._active_watchers.add("w-watch-gap")
+
+        send_out: dict = {}
+        t_send = threading.Thread(target=lambda: send_out.update(wm.send("w-watch-gap", "gen2")))
+        t_send.start()
+        time.sleep(0.08)
+        assert t_send.is_alive()
+        assert wm.get_worker("w-watch-gap")["run_generation"] == 1
+        assert wm.get_worker("w-watch-gap")["status"] == "running"
+
+        assert wm._finalize_worker("w-watch-gap", 1, "completed", "gen1-done", "") is True
+        with wm._lock:
+            wm._active_watchers.discard("w-watch-gap")
+
+        t_send.join(timeout=5.0)
+        assert not t_send.is_alive()
+        assert hook_statuses == ["completed"]
+        assert send_out["delivery"] == "resumed"
+        assert send_out["worker"]["run_generation"] == 2
+        assert home.history(limit=5)[0]["subject"].startswith("worker w-watch-gap:")
+    finally:
+        wm.shutdown()

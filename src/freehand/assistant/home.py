@@ -1648,12 +1648,11 @@ class AssistantHome:
 
             iso_ts = _iso_utc(timestamp)
             turn_label = str(turn_index) if turn_index is not None else "n/a"
-            clean_prefix = " ".join(str(subject_prefix or "").split()).rstrip(":").strip()
+            clean_prefix = " ".join(str(subject_prefix or "").split())[:48].rstrip(":").strip()
             # Never allow a non-bootstrap checkpoint to spoof the protected `bootstrap:` prefix.
             if clean_prefix.lower() == "bootstrap" or clean_prefix.lower().startswith("bootstrap:"):
                 clean_prefix = ""
-            trimmed_prefix = clean_prefix[:48].rstrip(":").strip()
-            prefix = trimmed_prefix if trimmed_prefix else f"turn {turn_label}"
+            prefix = clean_prefix if clean_prefix else f"turn {turn_label}"
             subject = f"{prefix}: {', '.join(files[:4])}"
             if len(files) > 4:
                 subject += f" (+{len(files) - 4})"

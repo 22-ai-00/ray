@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 DEFAULT_MAX_WORKERS = 4
 DEFAULT_WORKER_AUTO_COMMIT = True
+_FINALIZE_WAIT_TIMEOUT_S = 35.0
 DEFAULT_HANDBACK_COALESCE_S = 0.25
 DEFAULT_HANDBACK_RETRY_S = 0.5
 DEFAULT_MAX_REPORT_ATTEMPTS = 3
@@ -933,14 +934,12 @@ class WorkerManager:
             reply_text = (step_text.strip() or last_text.strip() or _last_assistant_text(controller.dir)).strip()
             with self._lock:
                 cancel_req = wid in self._cancel_requested
-                self._cancel_requested.discard(wid)
-            if last_turn_status in ("replied", "done"):
+            if cancel_req and last_turn_status in ("replied", "done", "interrupted"):
+                self._finalize_worker(wid, generation, "canceled", "", "Canceled by request.")
+            elif last_turn_status in ("replied", "done"):
                 self._finalize_worker(wid, generation, "completed", _clip_summary(reply_text or last_turn_summary), "")
             elif last_turn_status == "interrupted":
-                if cancel_req:
-                    self._finalize_worker(wid, generation, "canceled", "", "Canceled by request.")
-                else:
-                    self._finalize_worker(wid, generation, "interrupted", "", "Worker interrupted.")
+                self._finalize_worker(wid, generation, "interrupted", "", "Worker interrupted.")
             elif last_turn_status:
                 self._finalize_worker(
                     wid,
@@ -951,8 +950,8 @@ class WorkerManager:
                 )
             else:
                 outcome, summary, err = _inspect_session_outcome(controller.dir)
-                if cancel_req and outcome == "interrupted":
-                    outcome, err = "canceled", "Canceled by request."
+                if cancel_req and outcome in ("interrupted", "completed"):
+                    outcome, summary, err = "canceled", "", "Canceled by request."
                 self._finalize_worker(wid, generation, outcome, summary, err)
             finalized = True
         finally:
@@ -1035,31 +1034,37 @@ class WorkerManager:
         now = time.time()
         commit_info: tuple[str, str] | None = None
         fin_ev: threading.Event | None = None
-        if status == "completed" and not self._shutting_down:
-            with self._lock:
-                if wid not in self._finalizing_events:
-                    with contextlib.closing(self._connect()) as conn:
-                        row = conn.execute(
-                            "SELECT status, session_id, title FROM workers WHERE id = ? AND run_generation = ?",
-                            (wid, generation),
-                        ).fetchone()
-                    if row is not None and row["status"] in ACTIVE_STATUSES:
-                        fin_ev = threading.Event()
-                        self._finalizing_events[wid] = fin_ev
-                        commit_info = (str(row["session_id"] or ""), str(row["title"] or ""))
-        else:
-            # If a completion checkpoint for this worker is already in flight, wait for it to settle.
-            while True:
-                with self._lock:
-                    other_ev = self._finalizing_events.get(wid)
-                if other_ev is None or not other_ev.wait(timeout=35.0):
-                    break
-
         hook: Callable[[dict[str, Any]], None] | None = None
         worker_snapshot: dict[str, Any] | None = None
         handback_mode = DEFAULT_HANDBACK_MODE
         updated = False
         try:
+            deadline = time.monotonic() + _FINALIZE_WAIT_TIMEOUT_S
+            while True:
+                other_ev: threading.Event | None = None
+                with self._lock:
+                    other_ev = self._finalizing_events.get(wid)
+                    if other_ev is None:
+                        if status in ("completed", "interrupted") and wid in self._cancel_requested:
+                            status = "canceled"
+                            summary = ""
+                            error = "Canceled by request."
+                        if status == "completed" and not self._shutting_down:
+                            with contextlib.closing(self._connect()) as conn:
+                                row = conn.execute(
+                                    "SELECT status, session_id, title FROM workers "
+                                    "WHERE id = ? AND run_generation = ?",
+                                    (wid, generation),
+                                ).fetchone()
+                            if row is not None and row["status"] in ACTIVE_STATUSES:
+                                fin_ev = threading.Event()
+                                self._finalizing_events[wid] = fin_ev
+                                commit_info = (str(row["session_id"] or ""), str(row["title"] or ""))
+                        break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not other_ev.wait(timeout=remaining):
+                    return False
+
             if commit_info is not None:
                 c_sid, c_title = commit_info
                 self._maybe_auto_commit_home(
@@ -1151,6 +1156,48 @@ class WorkerManager:
             return True
         return False
 
+    def _requeue_for_resume_locked(
+        self,
+        conn: sqlite3.Connection,
+        wid: str,
+        message: str,
+        *,
+        require_status: str = "",
+    ) -> bool:
+        with conn:
+            self._cancel_requested.discard(wid)
+            if require_status:
+                cur = conn.execute(
+                    """
+                    UPDATE workers
+                    SET status = 'queued',
+                        pending_input = ?,
+                        error = '',
+                        finished_at = NULL,
+                        reported_at = NULL,
+                        report_attempts = 0,
+                        run_generation = run_generation + 1
+                    WHERE id = ? AND status = ?
+                    """,
+                    (message, wid, require_status),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE workers
+                    SET status = 'queued',
+                        pending_input = ?,
+                        error = '',
+                        finished_at = NULL,
+                        reported_at = NULL,
+                        report_attempts = 0,
+                        run_generation = run_generation + 1
+                    WHERE id = ?
+                    """,
+                    (message, wid),
+                )
+            return cur.rowcount > 0
+
     def send(self, worker_id: str, message: str) -> dict[str, Any]:
         """Steer a running worker, append to a queued worker, or resume a finished worker on its session."""
         clean_msg = str(message or "").strip()
@@ -1159,43 +1206,28 @@ class WorkerManager:
         if not self.db_path.is_file():
             raise WorkerNotFoundError(f"No worker matches {worker_id!r}.")
         lookup_id = worker_id
+        deadline = time.monotonic() + _FINALIZE_WAIT_TIMEOUT_S
         while True:
             fin_ev: threading.Event | None = None
+            steer_sid = ""
+            queued_updated = False
+            resumed = False
             with self._lock, contextlib.closing(self._connect()) as conn:
                 row = self._fetch_row_locked(conn, lookup_id)
                 rec = _row_to_dict(row)
                 wid = rec["id"]
-                fin_ev = self._finalizing_events.get(wid)
-            if fin_ev is not None:
-                if not fin_ev.wait(timeout=35.0):
-                    break
                 lookup_id = wid
-                continue
-            break
-        status = rec["status"]
-        if status == "running" and rec["session_id"]:
-            try:
-                controller = self.hub.controller(rec["session_id"])
-            except Exception:  # noqa: BLE001
-                controller = None
-            if controller is not None and controller.busy:
-                from freehand.control import ControlError
-
-                try:
-                    outcome = controller.send(clean_msg, mode="steer", source=f"worker:{wid}")
-                    return {"worker": self.get_worker(wid), "delivery": "steered", "result": outcome}
-                except ControlError as exc:
-                    raise WorkerError(str(exc)) from None
-
-        while True:
-            fin_ev = None
-            queued_updated = False
-            with self._lock, contextlib.closing(self._connect()) as conn:
                 fin_ev = self._finalizing_events.get(wid)
                 if fin_ev is None:
-                    row = self._fetch_row_locked(conn, wid)
-                    rec = _row_to_dict(row)
-                    if rec["status"] == "queued":
+                    status = rec["status"]
+                    if status == "running":
+                        if rec["session_id"]:
+                            steer_sid = str(rec["session_id"])
+                        elif wid not in self._active_watchers:
+                            resumed = self._requeue_for_resume_locked(
+                                conn, wid, clean_msg, require_status="running"
+                            )
+                    elif status == "queued":
                         with conn:
                             base = rec["pending_input"] or rec["prompt"]
                             updated_text = f"{base}\n\n[Follow-up]\n{clean_msg}"
@@ -1203,40 +1235,58 @@ class WorkerManager:
                                 "UPDATE workers SET pending_input = ? WHERE id = ? AND status = 'queued'",
                                 (updated_text, wid),
                             )
-                        if cur.rowcount:
-                            queued_updated = True
-                    if not queued_updated:
-                        with conn:
-                            self._cancel_requested.discard(wid)
-                            conn.execute(
-                                """
-                                UPDATE workers
-                                SET status = 'queued',
-                                    pending_input = ?,
-                                    error = '',
-                                    finished_at = NULL,
-                                    reported_at = NULL,
-                                    report_attempts = 0,
-                                    run_generation = run_generation + 1
-                                WHERE id = ?
-                                """,
-                                (clean_msg, wid),
-                            )
+                        queued_updated = cur.rowcount > 0
+                    else:
+                        resumed = self._requeue_for_resume_locked(conn, wid, clean_msg)
             if fin_ev is not None:
-                if not fin_ev.wait(timeout=35.0):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not fin_ev.wait(timeout=remaining):
                     raise WorkerError(f"Timed out waiting for worker {wid} to finish finalizing.")
                 continue
             if queued_updated:
                 return {"worker": self.get_worker(wid), "delivery": "queued", "result": "queued"}
-            break
-        self._drain_queue()
-        return {"worker": self.get_worker(wid), "delivery": "resumed", "result": "queued"}
+            if resumed:
+                self._drain_queue()
+                return {"worker": self.get_worker(wid), "delivery": "resumed", "result": "queued"}
+
+            if steer_sid and self.hub is not None:
+                try:
+                    controller = self.hub.controller(steer_sid)
+                except Exception:  # noqa: BLE001
+                    controller = None
+                if controller is not None and controller.busy:
+                    from freehand.control import ControlError
+
+                    try:
+                        outcome = controller.send(clean_msg, mode="steer", source=f"worker:{wid}")
+                        return {"worker": self.get_worker(wid), "delivery": "steered", "result": outcome}
+                    except ControlError as exc:
+                        raise WorkerError(str(exc)) from None
+
+            with self._lock:
+                still_watched = wid in self._active_watchers or wid in self._finalizing_events
+            if still_watched:
+                if time.monotonic() >= deadline:
+                    raise WorkerError(f"Timed out waiting for worker {wid} to finish finalizing.")
+                time.sleep(0.02)
+                continue
+
+            with self._lock, contextlib.closing(self._connect()) as conn:
+                if wid in self._finalizing_events or wid in self._active_watchers:
+                    continue
+                if self._requeue_for_resume_locked(conn, wid, clean_msg, require_status="running"):
+                    resumed = True
+            if resumed:
+                self._drain_queue()
+                return {"worker": self.get_worker(wid), "delivery": "resumed", "result": "queued"}
 
     def cancel(self, worker_id: str) -> dict[str, Any]:
         """Cancel a queued or running worker without affecting the canonical foreground session."""
         if not self.db_path.is_file():
             raise WorkerNotFoundError(f"No worker matches {worker_id!r}.")
         lookup_id = worker_id
+        deadline = time.monotonic() + _FINALIZE_WAIT_TIMEOUT_S
+        added_cancel_req = False
         while True:
             fin_ev: threading.Event | None = None
             hook: Callable[[dict[str, Any]], None] | None = None
@@ -1246,6 +1296,7 @@ class WorkerManager:
                 row = self._fetch_row_locked(conn, lookup_id)
                 rec = _row_to_dict(row)
                 wid = rec["id"]
+                lookup_id = wid
                 fin_ev = self._finalizing_events.get(wid)
                 if fin_ev is None:
                     if rec["status"] == "queued":
@@ -1263,11 +1314,13 @@ class WorkerManager:
                             schedule = should_handback(rec.get("handback"), "canceled")
                             canceled_queued = True
                     elif rec["status"] == "running":
+                        if wid not in self._cancel_requested:
+                            added_cancel_req = True
                         self._cancel_requested.add(wid)
             if fin_ev is not None:
-                if not fin_ev.wait(timeout=35.0):
-                    break
-                lookup_id = wid
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not fin_ev.wait(timeout=remaining):
+                    raise WorkerError(f"Timed out waiting for worker {wid} to finish finalizing.")
                 continue
             break
         if canceled_queued:
@@ -1285,12 +1338,16 @@ class WorkerManager:
             return {"worker": rec, "canceled": False, "already_terminal": True}
 
         sid = rec.get("session_id") or ""
-        controller = self.hub.controllers.get(sid) if sid else None
-        if controller is None and sid:
-            try:
-                controller = self.hub.controller(sid)
-            except Exception:  # noqa: BLE001
-                controller = None
+        controller = None
+        if sid and self.hub is not None:
+            controllers = getattr(self.hub, "controllers", None)
+            if isinstance(controllers, dict):
+                controller = controllers.get(sid)
+            if controller is None:
+                try:
+                    controller = self.hub.controller(sid)
+                except Exception:  # noqa: BLE001
+                    controller = None
         if controller is not None and controller.busy:
             controller.interrupt()
         else:
@@ -1298,6 +1355,8 @@ class WorkerManager:
             self._drain_queue()
             if not did_cancel:
                 cur = self.get_worker(wid)
+                if added_cancel_req and cur["status"] == "canceled":
+                    return {"worker": cur, "canceled": True, "already_terminal": False}
                 return {"worker": cur, "canceled": False, "already_terminal": cur["status"] not in ACTIVE_STATUSES}
         return {"worker": self.get_worker(wid), "canceled": True, "already_terminal": False}
 
