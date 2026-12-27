@@ -139,6 +139,30 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Wheel-First GitHub Release Upgrades & SHA-256 Verification (`v0.2.29`)
+
+- **Wheel-first `ray update` without `git` or PyPI fallback**: `ray update` now resolves the target GitHub
+  Release via `/releases/latest` HTTP 302 redirect (falling back to the GitHub Releases REST API), downloads
+  `freehand_ai-<ver>-py3-none-any.whl` and `SHA256SUMS.txt` into a temporary directory cleaned up on exit
+  (or via a POSIX `EXIT` trap on detached Linux systemd transient units), verifies SHA-256 strictly before
+  invoking `uv`, and never falls back to PyPI `uv tool upgrade freehand-ai` (which only hosts old `0.2.0`).
+  Source checkouts and editable installs keep the `git pull` guard; wheel HTTP 404 falls back to
+  `git+https://...` only when `git` is installed on `PATH`.
+- **`--no-cache` hardlink-cache bypass & receipt preservation**: installs with
+  `uv tool install --force --reinstall --no-cache` so Linux hardlinked `UV_CACHE_DIR/archive-v0` inodes mutated
+  by local in-place patches are always replaced with pristine wheel contents, and parses `uv-receipt.toml`
+  (via `tomllib` or the Python 3.10 fallback) to preserve installed `extras` (such as `[all]` / `[feishu]`)
+  and `python` constraints (e.g., `>=3.11`).
+- **CLI flags, repo overrides & proxy hints**: adds `--version <vX.Y.Z|X.Y.Z>`, `--force`, `--check`, and
+  `--json` (emitting `current`, `latest`, `tag`, `update_available`, `release_url`, `repo`, `install_mode`),
+  honors `RAY_GITHUB_REPO` / `FREEHAND_UPDATE_REPO`, routes HTTP via `HTTP_PROXY` / `HTTPS_PROXY` /
+  `ALL_PROXY` (including SOCKS5) and CIDR `NO_PROXY`, and exits non-zero with actionable proxy hints on
+  network, TLS, timeout, or HTTP errors.
+- **Wheel-first `install.sh` & `install.ps1`**: both installers default to verified GitHub Release wheels
+  (zero `git` required unless installing a non-release `--ref` / `-Ref` or falling back on HTTP 404), keeping
+  `install.sh` strictly POSIX `sh` and `install.ps1` pure 7-bit ASCII without a UTF-8 BOM (using PEP 508
+  `file://` URIs via `[System.Uri].AbsoluteUri` when extras are enabled on Windows).
+
 ### Human-Like Multi-Task Smoothness, Fast-Track Triage & Proactive Check-Ins (`v0.2.28`)
 
 - **Heavy-work offloading guidance**: `SELF.md` principle #8 (`DEFAULT_SELF_MD` / `DEFAULT_SELF_MD_EN`)
