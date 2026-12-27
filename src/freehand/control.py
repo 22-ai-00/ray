@@ -434,6 +434,9 @@ class Controller:
         self.active_turn_text: str = ""
         self.active_tool_count: int = 0
         self.active_recent_steps: list[str] = []
+        self.active_reasoning_summary: str = ""
+        self._reasoning_turn_fresh: bool = True
+        self.recent_side_exchanges: list[dict[str, str]] = []
         self._pending_side_notes: list[str] = []
         self._side_exchange_seq: int = 0
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
@@ -487,6 +490,15 @@ class Controller:
                           "transport_fallback"):
                 self.retry = None
             self.doing = doing(event, self.doing)
+            if kind == "model_call":
+                self._reasoning_turn_fresh = True
+            elif kind in ("reasoning", "thinking", "thinking_delta", "thought"):
+                delta = str(event.get("delta") if event.get("delta") is not None else (event.get("text") or ""))
+                if delta:
+                    if self._reasoning_turn_fresh:
+                        self.active_reasoning_summary = ""
+                        self._reasoning_turn_fresh = False
+                    self.active_reasoning_summary = (self.active_reasoning_summary + delta)[-400:]
             if kind == "tool_start":
                 self.active_tool_count += 1
                 args = event.get("args") if isinstance(event.get("args"), dict) else {}
@@ -494,11 +506,37 @@ class Controller:
                 if not raw_step:
                     cmd = str(args.get("command") or "")
                     raw_step = next((ln.strip() for ln in cmd.splitlines() if ln.strip()), "")
+                tool_name = str(event.get("name") or "tool")
                 if not raw_step:
-                    raw_step = str(event.get("name") or "tool")
-                self.active_recent_steps.append(_clip_note(raw_step, 80))
-                if len(self.active_recent_steps) > 4:
-                    del self.active_recent_steps[:-4]
+                    raw_step = tool_name
+                elif tool_name != "bash" and raw_step != tool_name:
+                    raw_step = f"{tool_name}: {raw_step}"
+                self.active_recent_steps.append(_clip_note(raw_step, 90))
+                if len(self.active_recent_steps) > 5:
+                    del self.active_recent_steps[:-5]
+            elif kind == "tool_end" and self.active_recent_steps:
+                if not self.active_recent_steps[-1].endswith("]"):
+                    ok = event.get("ok", True) is not False
+                    st = str(event.get("status") or "").strip()
+                    tag = st or ("ok" if ok else "error")
+                    if not ok:
+                        raw_out = str(event.get("output") or "")
+                        err_line = ""
+                        for ln in raw_out.splitlines():
+                            s = ln.strip()
+                            if not s:
+                                continue
+                            if s.startswith("[") and s.endswith("]") and (
+                                s.startswith("[exit ") or s.startswith("[timeout") or s.startswith("[signal")
+                            ):
+                                continue
+                            err_line = s
+                            break
+                        if err_line:
+                            red = asst_providers.redact_error_text(err_line, limit=60)
+                            if red:
+                                tag = f"{tag}: {red}"
+                    self.active_recent_steps[-1] = _clip_note(f"{self.active_recent_steps[-1]} [{tag}]", 120)
             if kind == "transport_fallback":
                 self.transport_notice = dict(event)
             elif kind in ("model_call", "turn_end"):
@@ -946,6 +984,27 @@ class Controller:
         )
         with self.lock:
             self._pending_side_notes.append(note)
+            self.recent_side_exchanges.append({
+                "user": _clip_note(clean_user, 160),
+                "reply": _clip_note(clean_reply, 220),
+                "route": "quick_reply",
+            })
+            if len(self.recent_side_exchanges) > 6:
+                del self.recent_side_exchanges[:-6]
+
+    def busy_context_snapshot(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of live busy-turn progress and recent side exchanges."""
+        with self.lock:
+            return {
+                "turn_text": str(self.active_turn_text or ""),
+                "tool_count": int(self.active_tool_count or 0),
+                "recent_steps": list(self.active_recent_steps),
+                "doing": dict(self.doing) if isinstance(self.doing, dict) else None,
+                "reasoning": _clip_note(self.active_reasoning_summary, 300),
+                "draft_text": _clip_note(self._said[-240:], 240) if self._said else "",
+                "recent_side_exchanges": [dict(x) for x in self.recent_side_exchanges[-5:]],
+                "asked_at": float(self.asked_at or 0.0),
+            }
 
     def _flush_pending_side_notes(self) -> None:
         """Append queued side-exchange notes strictly between turns to preserve prompt caching."""
@@ -1080,6 +1139,9 @@ class Controller:
             self.active_turn_text = _clean_active_turn_text(text)
             self.active_tool_count = 0
             self.active_recent_steps.clear()
+            self.active_reasoning_summary = ""
+            self._reasoning_turn_fresh = True
+            self.recent_side_exchanges.clear()
             self.asked_at = time.time()
         self.emit({"type": "user", "text": text, "images": len(images or []), "n": self.asked_count(),
                    **({"source": source} if source else {}),
@@ -1203,6 +1265,9 @@ class Controller:
         self.active_turn_text = ""
         self.active_tool_count = 0
         self.active_recent_steps.clear()
+        self.active_reasoning_summary = ""
+        self._reasoning_turn_fresh = True
+        self.recent_side_exchanges.clear()
         if self.deferred:
             # A failed turn must not silently discard the follow-ups it never started.
             self.emit({"type": "returned", "texts": [text for text, _ in self.deferred],
@@ -1250,6 +1315,9 @@ class Controller:
             self.active_turn_text = _clean_active_turn_text(text)
             self.active_tool_count = 0
             self.active_recent_steps.clear()
+            self.active_reasoning_summary = ""
+            self._reasoning_turn_fresh = True
+            self.recent_side_exchanges.clear()
             turn_source = self._turn_source
             turn_origin = _sanitize_origin(self._turn_origin)
         # Run rolling epoch check before checkpoint_async so rollover never contends on the snapshot lock.

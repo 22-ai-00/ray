@@ -272,12 +272,14 @@ def test_triage_classify_runner_bridge_isolation_fakechat_and_timeout(tmp_path):
     iso = triage._build_triage_agent_cfg(bridge_cfg, str(tmp_path), timeout_s=8.0)
     assert iso["reasoning_effort"] == "low"
     assert iso["max_turns"] == 1
-    assert iso["max_output_tokens"] == 1024
+    assert iso["max_output_tokens"] == 2048
+    assert iso["mid_turn_steering"] == "off"
     assert iso["status_line"] is False and iso["progress_updates"] is False
     assert iso["request_extra"]["engine"] == "replay"
     assert iso["request_extra"]["effort"] == "low"
     assert iso["request_extra"]["freehand_bridge"]["engine"] == "replay"
     assert iso["request_extra"]["freehand_bridge"]["effort"] == "low"
+    assert iso["request_extra"]["freehand_bridge"]["timeout_s"] == 8.0
     assert "session_id" not in iso["request_extra"]["freehand_bridge"]
 
     # Real FakeChat side-channel call must send tools=[] and parse JSON reply.
@@ -456,7 +458,8 @@ def test_gateway_busy_triage_steer_cot_note_defer_and_fallback(tmp_path, monkeyp
         assert r_steer["status"] == "triaging"
         wait_until(lambda: len(ctrl.sent_calls) == 1 and len(adapter.sent) == 1, timeout=3.0)
         assert ctrl.sent_calls[0]["mode"] == "steer"
-        assert "已补充进当前任务" in adapter.sent[0].text
+        assert "改代码记得提PR" in adapter.sent[0].text or "当前任务" in adapter.sent[0].text
+        assert "正在执行中，下一步会按此处理" not in adapter.sent[0].text
         assert "加入队列" not in adapter.sent[0].text
         wait_until(lambda: any("已听取补充：改代码记得提PR" in c.get("process_md", "")
                                for c in (adapter.cards_created + adapter.cards_updated)), timeout=3.0)

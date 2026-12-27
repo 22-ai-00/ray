@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import math
 import os
 import queue
 import re
@@ -3828,6 +3829,20 @@ def _resolve_bridge_options(payload: dict[str, Any], backend: str) -> tuple[str,
     return effort, engine
 
 
+def _resolve_bridge_timeout_s(payload: dict[str, Any], default_timeout_s: float) -> float:
+    fb = payload.get("freehand_bridge") if isinstance(payload.get("freehand_bridge"), dict) else {}
+    raw = fb.get("timeout_s")
+    if isinstance(raw, bool) or raw is None:
+        return default_timeout_s
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default_timeout_s
+    if not math.isfinite(val) or val <= 0.0:
+        return default_timeout_s
+    return min(float(default_timeout_s), max(1.0, val))
+
+
 def _validate_bridge_payload(
     payload: dict[str, Any],
 ) -> tuple[str, str, str, list[dict[str, Any]], list[dict[str, Any]]]:
@@ -3878,6 +3893,7 @@ def execute_chat_completions_rich(
     """Execute one bridge request and return `{model, text, tool_calls, prompt_chars, usage}`."""
     raw_model, backend, model_id, messages, tools = _validate_bridge_payload(payload)
     effort, engine = _resolve_bridge_options(payload, backend)
+    eff_timeout_s = _resolve_bridge_timeout_s(payload, timeout_s)
     use_parked = (
         backend == "agy-sub"
         and engine != ACP_ENGINE_REPLAY
@@ -3894,19 +3910,19 @@ def execute_chat_completions_rich(
                 tools,
                 model_id=model_id,
                 effort=effort,
-                timeout_s=timeout_s,
+                timeout_s=eff_timeout_s,
             )
         except _FallbackToReplay:
             pass
 
     prompt = render_bridge_prompt(messages, tools or None, backend=backend)
     if runner is not None:
-        raw_reply = runner(backend, model_id, prompt, timeout_s)
+        raw_reply = runner(backend, model_id, prompt, eff_timeout_s)
     elif backend == "agy-sub" and _BACKEND_RUNNERS.get("agy-sub") is run_agy_acp:
-        raw_reply = run_agy_acp(prompt, model_id=model_id, effort=effort, timeout_s=timeout_s)
+        raw_reply = run_agy_acp(prompt, model_id=model_id, effort=effort, timeout_s=eff_timeout_s)
     else:
         fn = _BACKEND_RUNNERS[backend]
-        raw_reply = fn(prompt, model_id=model_id, timeout_s=timeout_s)
+        raw_reply = fn(prompt, model_id=model_id, timeout_s=eff_timeout_s)
     text, tool_calls = _parse_replay_result(backend, raw_reply, tools)
     return {
         "model": raw_model,
@@ -3939,6 +3955,7 @@ def stream_chat_completions(
     """Return `(model_name, sse_byte_iterator)` with live chunk streaming for Parked-MCP."""
     raw_model, backend, model_id, messages, tools = _validate_bridge_payload(payload)
     effort, engine = _resolve_bridge_options(payload, backend)
+    eff_timeout_s = _resolve_bridge_timeout_s(payload, timeout_s)
     use_parked = (
         backend == "agy-sub"
         and engine != ACP_ENGINE_REPLAY
@@ -3955,7 +3972,7 @@ def stream_chat_completions(
                 tools,
                 model_id=model_id,
                 effort=effort,
-                timeout_s=timeout_s,
+                timeout_s=eff_timeout_s,
             )
             return raw_model, gen
         except _FallbackToReplay:
@@ -3967,7 +3984,7 @@ def stream_chat_completions(
             replay_payload["freehand_bridge"] = {**payload["freehand_bridge"], "engine": ACP_ENGINE_REPLAY}
     res = execute_chat_completions_rich(
         replay_payload,
-        timeout_s=timeout_s,
+        timeout_s=eff_timeout_s,
         runner=runner,
         headers=headers,
     )

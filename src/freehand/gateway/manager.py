@@ -202,6 +202,14 @@ class _DeliveryStream:
         self._thinking_emoji: str = str(getattr(adapter, "thinking_emoji", "THINKING") or "THINKING")
         self._thinking_reactions: list[tuple[str, str]] = []
         self._active_turn_token: str = uuid.uuid4().hex[:12]
+        self._recent_exchanges: list[dict[str, str]] = []
+        self._last_busy_reply: str = ""
+        self._live_state: dict[str, Any] = {
+            "phase": "thinking",
+            "reasoning": "",
+            "steps": [],
+            "retry_text": "",
+        }
         self._progress_id: str | None = None
         self._progress_ids: list[str] = []
         self._closed = False
@@ -261,6 +269,61 @@ class _DeliveryStream:
                 self._last_queued_notice_at = ts
                 return True
             return False
+
+    def record_busy_exchange(self, user_text: str, reply_text: str, route: str) -> None:
+        clean_reply = str(reply_text or "").strip()
+        if not clean_reply:
+            return
+        clean_user = " ".join(str(user_text or "").split())[:160]
+        clipped_reply = " ".join(clean_reply.split())[:220]
+        with self._notice_lock:
+            self._last_busy_reply = clean_reply
+            self._recent_exchanges.append({
+                "user": clean_user,
+                "reply": clipped_reply,
+                "route": str(route or "quick_reply"),
+            })
+            if len(self._recent_exchanges) > 6:
+                del self._recent_exchanges[:-6]
+
+    def recent_busy_exchanges(self) -> list[dict[str, str]]:
+        with self._notice_lock:
+            return [dict(item) for item in self._recent_exchanges[-5:]]
+
+    def last_busy_reply(self) -> str:
+        with self._notice_lock:
+            return self._last_busy_reply
+
+    def _sync_live_state(
+        self,
+        *,
+        phase: str,
+        reasoning: str,
+        steps: list[dict[str, Any]],
+        retry_text: str,
+    ) -> None:
+        formatted_steps: list[str] = []
+        for st in steps[-5:]:
+            name = str(st.get("name") or "tool")
+            summary = str(st.get("summary") or "").strip()
+            status = str(st.get("status") or "").strip()
+            label = f"{name}: {summary}" if (name != "bash" and summary and summary != name) else (summary or name)
+            if status in ("done", "error"):
+                label = f"{label} [{status}]"
+            formatted_steps.append(label[:120])
+        with self._notice_lock:
+            self._live_state = {
+                "phase": str(phase or "thinking"),
+                "reasoning": " ".join(str(reasoning or "")[-400:].split())[:300],
+                "steps": formatted_steps,
+                "retry_text": str(retry_text or "")[:160],
+            }
+
+    def live_busy_snapshot(self) -> dict[str, Any]:
+        with self._notice_lock:
+            snap = dict(self._live_state)
+            snap["steps"] = list(self._live_state.get("steps") or ())
+            return snap
 
     def _update_progress(self, progress_text: str) -> None:
         if self.adapter.supports_edit and self._progress_id:
@@ -372,6 +435,14 @@ class _DeliveryStream:
             else:
                 timeline_blocks.append({"kind": "tool_group", "steps": [step_dict]})
 
+        def _update_live_state() -> None:
+            self._sync_live_state(
+                phase=live_phase,
+                reasoning="".join(reasoning_chunks),
+                steps=tool_steps,
+                retry_text=active_retry_text,
+            )
+
         def _reset_turn_state() -> None:
             nonlocal step_text, last_text, last_progress_at, reacted_thinking
             nonlocal turn_card_handle, turn_card_create_failed, reasoning_chars
@@ -400,6 +471,14 @@ class _DeliveryStream:
             with self._notice_lock:
                 self._last_queued_notice_at = 0.0
                 self._active_turn_token = uuid.uuid4().hex[:12]
+                self._recent_exchanges.clear()
+                self._last_busy_reply = ""
+                self._live_state = {
+                    "phase": "thinking",
+                    "reasoning": "",
+                    "steps": [],
+                    "retry_text": "",
+                }
             self.started_at = time.monotonic()
 
         def _render_live_md(now_ts: float) -> str:
@@ -616,6 +695,7 @@ class _DeliveryStream:
                             timeline_blocks.append({"kind": "reasoning", "text": delta[:16000]})
                         live_phase = "thinking"
                         live_dirty = True
+                        _update_live_state()
                         _flush_live_card(force=(turn_card_handle is None))
                 elif kind in ("text", "text_delta"):
                     if is_foreign or foreign_turn:
@@ -630,6 +710,7 @@ class _DeliveryStream:
                             active_retry_text = ""
                             live_phase = "writing"
                             live_dirty = True
+                            _update_live_state()
                             _flush_live_card(force=(turn_card_handle is None))
                 elif kind == "retry":
                     if is_foreign or foreign_turn or in_handback:
@@ -671,6 +752,7 @@ class _DeliveryStream:
                                 retry_notes.append(progress_text)
                             live_phase = "retrying"
                             live_dirty = True
+                            _update_live_state()
                             _flush_live_card(force=True)
                         else:
                             progress_text = i18n.tr(
@@ -696,6 +778,7 @@ class _DeliveryStream:
                                 retry_notes.append(fb_text)
                             live_phase = "retrying"
                             live_dirty = True
+                            _update_live_state()
                             _flush_live_card(force=True)
                         else:
                             self._update_progress(fb_text)
@@ -706,6 +789,7 @@ class _DeliveryStream:
                     if live_card:
                         active_retry_text = ""
                         live_dirty = True
+                        _update_live_state()
                 elif kind in ("tool_start", "tool_end"):
                     if is_foreign or foreign_turn:
                         continue
@@ -733,6 +817,7 @@ class _DeliveryStream:
                             _append_timeline_step(step_entry)
                             live_phase = "tool"
                             live_dirty = True
+                            _update_live_state()
                             _flush_live_card(force=(turn_card_handle is None or len(tool_steps) == 1))
                         else:
                             ok_flag = ev.get("ok", True) is not False
@@ -774,6 +859,7 @@ class _DeliveryStream:
                                 _append_timeline_step(new_step)
                             live_phase = "thinking"
                             live_dirty = True
+                            _update_live_state()
                             _flush_live_card()
                     elif now - last_progress_at >= self.progress_interval_s:
                         last_progress_at = now
@@ -987,6 +1073,7 @@ class GatewayManager:
         self._burst_pending: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._burst_gen = 0
         self._deliveries: dict[tuple[str, str, str], _DeliveryStream] = {}
+        self._triage_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self._managed_specs: dict[str, str] = {}
         self._peer_bot_turns: dict[str, list[float]] = {}
         self.started = False
@@ -1886,6 +1973,83 @@ class GatewayManager:
         except Exception:  # noqa: BLE001
             pass
 
+    def _triage_lock_for(self, key: tuple[str, str, str]) -> threading.Lock:
+        with self._lock:
+            lock = self._triage_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._triage_locks[key] = lock
+            return lock
+
+    @staticmethod
+    def _snapshot_busy_context(controller: Controller, stream: _DeliveryStream | None) -> dict[str, Any]:
+        snap_fn = getattr(controller, "busy_context_snapshot", None)
+        if callable(snap_fn):
+            ctx = dict(snap_fn())
+        else:
+            ctrl_lock = getattr(controller, "lock", None)
+            if ctrl_lock is not None:
+                with ctrl_lock:
+                    ctx = {
+                        "turn_text": str(getattr(controller, "active_turn_text", "") or ""),
+                        "tool_count": int(getattr(controller, "active_tool_count", 0) or 0),
+                        "recent_steps": list(getattr(controller, "active_recent_steps", None) or ()),
+                        "doing": (
+                            dict(getattr(controller, "doing", None))
+                            if isinstance(getattr(controller, "doing", None), dict)
+                            else None
+                        ),
+                        "reasoning": str(getattr(controller, "active_reasoning_summary", "") or ""),
+                        "recent_side_exchanges": [
+                            dict(x) for x in (getattr(controller, "recent_side_exchanges", None) or ())[-5:]
+                            if isinstance(x, dict)
+                        ],
+                        "asked_at": float(getattr(controller, "asked_at", 0.0) or 0.0),
+                    }
+            else:
+                ctx = {
+                    "turn_text": str(getattr(controller, "active_turn_text", "") or ""),
+                    "tool_count": int(getattr(controller, "active_tool_count", 0) or 0),
+                    "recent_steps": list(getattr(controller, "active_recent_steps", None) or ()),
+                    "doing": None,
+                    "reasoning": "",
+                    "recent_side_exchanges": [],
+                    "asked_at": float(getattr(controller, "asked_at", 0.0) or 0.0),
+                }
+
+        stream_exchanges: list[dict[str, str]] = []
+        last_reply = ""
+        if stream is not None:
+            live = stream.live_busy_snapshot()
+            if not ctx.get("reasoning") and live.get("reasoning"):
+                ctx["reasoning"] = str(live["reasoning"])
+            if live.get("steps") and len(live["steps"]) >= len(ctx.get("recent_steps") or ()):
+                ctx["recent_steps"] = list(live["steps"])
+            if ctx.get("doing") is None and live.get("phase"):
+                ctx["doing"] = {"kind": str(live["phase"])}
+            stream_exchanges = stream.recent_busy_exchanges()
+            last_reply = stream.last_busy_reply()
+
+        ctrl_exchanges = [x for x in (ctx.get("recent_side_exchanges") or []) if isinstance(x, dict)]
+        if stream_exchanges:
+            ctx["recent_side_exchanges"] = stream_exchanges
+        else:
+            ctx["recent_side_exchanges"] = ctrl_exchanges
+        if not last_reply and ctx["recent_side_exchanges"]:
+            last_reply = str((ctx["recent_side_exchanges"][-1] or {}).get("reply") or "")
+        ctx["last_reply"] = last_reply
+
+        now_mono = time.monotonic()
+        asked_at = float(ctx.get("asked_at") or 0.0)
+        ctx["elapsed_s"] = max(
+            (now_mono - stream.started_at) if stream is not None else 0.0,
+            (time.time() - asked_at) if asked_at > 0 else 0.0,
+        )
+        ctx["retrying"] = bool(
+            (stream is not None and stream.is_retrying) or getattr(controller, "retry", None)
+        )
+        return ctx
+
     def _run_busy_triage(
         self,
         controller: Controller,
@@ -1897,142 +2061,277 @@ class GatewayManager:
         snap_turn_text: str,
         snap_tool_count: int,
         snap_recent_steps: list[str],
+        snap_doing: dict[str, Any] | None = None,
+        snap_reasoning: str = "",
+        snap_elapsed_s: float = 0.0,
+        snap_retrying: bool = False,
+        snap_side_exchanges: list[dict[str, str]] | None = None,
         reacted_ok: bool,
         thinking_emoji: str,
         thinking_rid: str,
     ) -> None:
-        recalled_ctx = ""
-        try:
-            recalled_ctx = recall.build_recall_context(
-                raw_text,
-                session_id=controller.dir.name,
-                max_items=2,
-                max_chars=600,
-                consume_mention=False,
-            )
-        except Exception:  # noqa: BLE001
+        with self._triage_lock_for(key):
+            with self._lock:
+                cur_stream = self._deliveries.get(key)
+            fresh = self._snapshot_busy_context(controller, cur_stream)
+            eff_turn_text = str(fresh.get("turn_text") or snap_turn_text)
+            eff_tool_count = max(int(fresh.get("tool_count") or 0), int(snap_tool_count or 0))
+            eff_steps = list(fresh.get("recent_steps") or snap_recent_steps)
+            eff_doing = fresh.get("doing") if fresh.get("doing") is not None else snap_doing
+            eff_reasoning = str(fresh.get("reasoning") or snap_reasoning)
+            eff_elapsed_s = max(float(fresh.get("elapsed_s") or 0.0), float(snap_elapsed_s or 0.0))
+            eff_retrying = bool(fresh.get("retrying") or snap_retrying)
+            eff_exchanges = list(fresh.get("recent_side_exchanges") or snap_side_exchanges or ())
+            last_reply = str(fresh.get("last_reply") or "")
+
             recalled_ctx = ""
-
-        is_peer_bot = bool(getattr(msg, "is_bot", False))
-        bot_prefix = self._peer_bot_prefix(msg)
-        triage_text = f"{bot_prefix}\n{raw_text}" if (bot_prefix and raw_text) else (bot_prefix or raw_text)
-        fn = self._triage_fn or triage.classify_and_maybe_reply
-        try:
-            decision = fn(
-                controller,
-                triage_text,
-                active_turn_text=snap_turn_text,
-                active_tool_count=snap_tool_count,
-                active_recent_steps=snap_recent_steps,
-                recalled_context=recalled_ctx,
-            )
-        except Exception:  # noqa: BLE001
-            decision = None
-
-        route = "defer" if is_peer_bot else "steer"
-        ack_text = ""
-        reply_text = ""
-        if isinstance(decision, dict):
-            cand_route = str(decision.get("route") or "").strip().lower()
-            cand_ack = decision.get("ack").strip() if isinstance(decision.get("ack"), str) else ""
-            cand_reply = decision.get("reply").strip() if isinstance(decision.get("reply"), str) else ""
-            if cand_route == "quick_reply" and cand_reply:
-                route, reply_text = "quick_reply", cand_reply
-            elif cand_route == "defer":
-                route, ack_text = "defer", cand_ack
-            elif cand_route == "steer":
-                route, ack_text = "steer", cand_ack
-
-        if self._closed:
-            if reacted_ok:
-                self._remove_thinking_reaction(adapter, msg.chat_id, msg.message_id, thinking_emoji, thinking_rid)
-            return
-
-        if route == "quick_reply":
-            self._send_reply(adapter, msg, reply_text)
-            if reacted_ok:
-                self._remove_thinking_reaction(adapter, msg.chat_id, msg.message_id, thinking_emoji, thinking_rid)
-            rec_fn = getattr(controller, "record_side_exchange", None)
-            if callable(rec_fn):
-                try:
-                    rec_fn(triage_text, reply_text, source=f"gateway:{msg.platform}")
-                except Exception:  # noqa: BLE001
-                    pass
-            return
-
-        still_busy = bool(getattr(controller, "busy", False))
-        stream: _DeliveryStream | None = None
-        created = False
-        if adapter is not None:
-            stream, created = self._ensure_delivery_stream(
-                key,
-                controller,
-                adapter,
-                msg.chat_id,
-                msg.message_id or None,
-                force_new=(not still_busy),
-            )
-
-        send_mode = "queue" if (route == "defer" and still_busy) else "steer"
-        try:
-            expanded = self.hub.expand(controller, raw_text)
-            framed = self._frame_inbound_text(msg, expanded)
-            outcome = controller.send(
-                framed,
-                images=[],
-                mode=send_mode,
-                source=f"gateway:{msg.platform}",
-                origin={
-                    "platform": msg.platform,
-                    "chat_id": msg.chat_id,
-                    "reply_to": msg.message_id or "",
-                },
-            )
-        except ControlError as exc:
-            if created and stream is not None:
-                stream.stop()
-                self._drop_delivery(key, stream)
-            if reacted_ok:
-                self._remove_thinking_reaction(adapter, msg.chat_id, msg.message_id, thinking_emoji, thinking_rid)
-            self._send_reply(adapter, msg, i18n.tr(f"已拒绝：{exc}", f"Refused: {exc}"))
-            return
-
-        if outcome == "started":
-            if adapter is not None and not created:
-                with self._lock:
-                    cur = self._deliveries.get(key)
-                    alive = cur is not None and not cur._closed and (cur.thread is None or cur.thread.is_alive())
-                if not alive:
-                    stream, created = self._ensure_delivery_stream(
-                        key,
-                        controller,
-                        adapter,
-                        msg.chat_id,
-                        msg.message_id or None,
-                        force_new=True,
-                    )
-            if reacted_ok and stream is not None and msg.message_id:
-                stream.track_thinking_reaction(msg.message_id, thinking_rid)
-            return
-
-        if outcome == "queued" and adapter is not None:
-            if reacted_ok and stream is not None and msg.message_id:
-                stream.track_thinking_reaction(msg.message_id, thinking_rid)
-            if route == "defer":
-                self._send_reply(adapter, msg, ack_text or triage.default_defer_ack(raw_text))
-                return
-            if stream is not None:
-                stream.inbox.put({"type": "steered_note", "text": triage_text})
-                now_ack = time.monotonic()
-                asked_at = float(getattr(controller, "asked_at", 0.0) or 0.0)
-                elapsed = max(
-                    now_ack - stream.started_at,
-                    (time.time() - asked_at) if asked_at > 0 else 0.0,
+            try:
+                recalled_ctx = recall.build_recall_context(
+                    raw_text,
+                    session_id=controller.dir.name,
+                    max_items=2,
+                    max_chars=600,
+                    consume_mention=False,
                 )
-                if elapsed >= _TRIAGE_STEER_ACK_MIN_S and stream.claim_queued_notice(
-                    now_ack, interval_s=_QUEUED_NOTICE_INTERVAL_S
+            except Exception:  # noqa: BLE001
+                recalled_ctx = ""
+
+            is_peer_bot = bool(getattr(msg, "is_bot", False))
+            bot_prefix = self._peer_bot_prefix(msg)
+            triage_text = f"{bot_prefix}\n{raw_text}" if (bot_prefix and raw_text) else (bot_prefix or raw_text)
+
+            decision: dict[str, str] | None = None
+            if eff_retrying and not is_peer_bot and self._triage_fn is None:
+                decision = triage.fallback_busy_decision(
+                    raw_text,
+                    active_turn_text=eff_turn_text,
+                    active_doing=eff_doing,
+                    active_tool_count=eff_tool_count,
+                    active_recent_steps=eff_steps,
+                    active_reasoning=eff_reasoning,
+                    elapsed_s=eff_elapsed_s,
+                    retrying=True,
+                    previous_reply=last_reply,
+                    is_peer_bot=False,
+                )
+            else:
+                fn = self._triage_fn or triage.classify_and_maybe_reply
+                call_kwargs: dict[str, Any] = {
+                    "active_turn_text": eff_turn_text,
+                    "active_tool_count": eff_tool_count,
+                    "active_recent_steps": eff_steps,
+                    "recalled_context": recalled_ctx,
+                }
+                optional_kwargs: dict[str, Any] = {
+                    "active_doing": eff_doing,
+                    "active_reasoning": eff_reasoning,
+                    "elapsed_s": eff_elapsed_s,
+                    "recent_side_exchanges": eff_exchanges,
+                    "retrying": eff_retrying,
+                    "is_peer_bot": is_peer_bot,
+                }
+                for opt_k, opt_v in optional_kwargs.items():
+                    if _accepts_kwarg(fn, opt_k):
+                        call_kwargs[opt_k] = opt_v
+                try:
+                    decision = fn(controller, triage_text, **call_kwargs)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Busy triage exception (%s): %s",
+                        type(exc).__name__,
+                        asst_providers.redact_error_text(str(exc), limit=120),
+                    )
+                    decision = None
+
+            parsed_ok = False
+            route = "defer" if is_peer_bot else "steer"
+            ack_text = ""
+            reply_text = ""
+            if isinstance(decision, dict):
+                raw_route = str(decision.get("route") or "").strip().lower()
+                cand_route = triage._ROUTE_ALIASES.get(raw_route, raw_route)
+                cand_ack = decision.get("ack").strip() if isinstance(decision.get("ack"), str) else ""
+                cand_reply = decision.get("reply").strip() if isinstance(decision.get("reply"), str) else ""
+                if cand_route == "quick_reply" and cand_reply:
+                    route, reply_text = "quick_reply", cand_reply
+                    parsed_ok = True
+                elif cand_route == "defer":
+                    route, ack_text = "defer", cand_ack
+                    parsed_ok = True
+                elif cand_route == "steer":
+                    route, ack_text = "steer", cand_ack
+                    parsed_ok = True
+
+            if not parsed_ok:
+                fb = triage.fallback_busy_decision(
+                    raw_text,
+                    active_turn_text=eff_turn_text,
+                    active_doing=eff_doing,
+                    active_tool_count=eff_tool_count,
+                    active_recent_steps=eff_steps,
+                    active_reasoning=eff_reasoning,
+                    elapsed_s=eff_elapsed_s,
+                    retrying=eff_retrying,
+                    previous_reply=last_reply,
+                    is_peer_bot=is_peer_bot,
+                )
+                route = fb["route"]
+                ack_text = fb["ack"]
+                reply_text = fb["reply"]
+            elif (
+                not is_peer_bot
+                and route == "steer"
+                and (
+                    triage.is_pure_status_query(raw_text)
+                    or triage.classify_meta_communication(raw_text) in ("missteer_complaint", "bot_complaint")
+                )
+            ):
+                # Guard against an LLM misclassifying a status question or complaint as a task supplement.
+                fb = triage.fallback_busy_decision(
+                    raw_text,
+                    active_turn_text=eff_turn_text,
+                    active_doing=eff_doing,
+                    active_tool_count=eff_tool_count,
+                    active_recent_steps=eff_steps,
+                    active_reasoning=eff_reasoning,
+                    elapsed_s=eff_elapsed_s,
+                    retrying=eff_retrying,
+                    previous_reply=last_reply,
+                    is_peer_bot=False,
+                )
+                route = fb["route"]
+                ack_text = fb["ack"]
+                reply_text = fb["reply"]
+
+            if self._closed:
+                if reacted_ok:
+                    self._remove_thinking_reaction(adapter, msg.chat_id, msg.message_id, thinking_emoji, thinking_rid)
+                return
+
+            if route == "quick_reply":
+                if (
+                    not is_peer_bot
+                    and last_reply
+                    and reply_text.strip() == last_reply.strip()
+                    and triage.is_pure_status_query(raw_text)
                 ):
-                    self._send_reply(adapter, msg, ack_text or triage.default_steer_ack(raw_text))
+                    reply_text = triage.synthesize_status_reply(
+                        raw_text,
+                        active_turn_text=eff_turn_text,
+                        active_doing=eff_doing,
+                        active_tool_count=eff_tool_count,
+                        active_recent_steps=eff_steps,
+                        active_reasoning=eff_reasoning,
+                        elapsed_s=eff_elapsed_s,
+                        retrying=eff_retrying,
+                        previous_reply=last_reply,
+                    )
+                self._send_reply(adapter, msg, reply_text)
+                if reacted_ok:
+                    self._remove_thinking_reaction(adapter, msg.chat_id, msg.message_id, thinking_emoji, thinking_rid)
+                if cur_stream is not None:
+                    cur_stream.record_busy_exchange(triage_text, reply_text, "quick_reply")
+                rec_fn = getattr(controller, "record_side_exchange", None)
+                if callable(rec_fn):
+                    try:
+                        rec_fn(triage_text, reply_text, source=f"gateway:{msg.platform}")
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+
+            still_busy = bool(getattr(controller, "busy", False))
+            stream: _DeliveryStream | None = None
+            created = False
+            if adapter is not None:
+                stream, created = self._ensure_delivery_stream(
+                    key,
+                    controller,
+                    adapter,
+                    msg.chat_id,
+                    msg.message_id or None,
+                    force_new=(not still_busy),
+                )
+
+            send_mode = "queue" if (route == "defer" and still_busy) else "steer"
+            try:
+                expanded = self.hub.expand(controller, raw_text)
+                framed = self._frame_inbound_text(msg, expanded)
+                outcome = controller.send(
+                    framed,
+                    images=[],
+                    mode=send_mode,
+                    source=f"gateway:{msg.platform}",
+                    origin={
+                        "platform": msg.platform,
+                        "chat_id": msg.chat_id,
+                        "reply_to": msg.message_id or "",
+                    },
+                )
+            except ControlError as exc:
+                if created and stream is not None:
+                    stream.stop()
+                    self._drop_delivery(key, stream)
+                if reacted_ok:
+                    self._remove_thinking_reaction(adapter, msg.chat_id, msg.message_id, thinking_emoji, thinking_rid)
+                self._send_reply(adapter, msg, i18n.tr(f"已拒绝：{exc}", f"Refused: {exc}"))
+                return
+
+            if outcome == "started":
+                if adapter is not None and not created:
+                    with self._lock:
+                        cur = self._deliveries.get(key)
+                        alive = cur is not None and not cur._closed and (cur.thread is None or cur.thread.is_alive())
+                    if not alive:
+                        stream, created = self._ensure_delivery_stream(
+                            key,
+                            controller,
+                            adapter,
+                            msg.chat_id,
+                            msg.message_id or None,
+                            force_new=True,
+                        )
+                if reacted_ok and stream is not None and msg.message_id:
+                    stream.track_thinking_reaction(msg.message_id, thinking_rid)
+                return
+
+            if outcome == "queued" and adapter is not None:
+                if reacted_ok and stream is not None and msg.message_id:
+                    stream.track_thinking_reaction(msg.message_id, thinking_rid)
+                if route == "defer":
+                    if not ack_text or (not is_peer_bot and last_reply and ack_text.strip() == last_reply.strip()):
+                        final_ack = triage.default_defer_ack(
+                            raw_text,
+                            previous_reply=last_reply,
+                            active_turn_text=eff_turn_text,
+                            is_question=triage.is_question_like(raw_text),
+                        )
+                    else:
+                        final_ack = ack_text
+                    self._send_reply(adapter, msg, final_ack)
+                    if stream is not None:
+                        stream.record_busy_exchange(triage_text, final_ack, "defer")
+                    return
+                if stream is not None:
+                    stream.inbox.put({"type": "steered_note", "text": triage_text})
+                    now_ack = time.monotonic()
+                    asked_at = float(getattr(controller, "asked_at", 0.0) or 0.0)
+                    elapsed = max(
+                        now_ack - stream.started_at,
+                        (time.time() - asked_at) if asked_at > 0 else 0.0,
+                    )
+                    if elapsed >= _TRIAGE_STEER_ACK_MIN_S and stream.claim_queued_notice(
+                        now_ack, interval_s=_QUEUED_NOTICE_INTERVAL_S
+                    ):
+                        if not ack_text or (not is_peer_bot and last_reply and ack_text.strip() == last_reply.strip()):
+                            final_ack = triage.default_steer_ack(
+                                raw_text,
+                                previous_reply=last_reply,
+                                active_turn_text=eff_turn_text,
+                            )
+                        else:
+                            final_ack = ack_text
+                        self._send_reply(adapter, msg, final_ack)
+                        stream.record_busy_exchange(triage_text, final_ack, "steer")
 
     def _dispatch_inbound(
         self,
@@ -2049,37 +2348,33 @@ class GatewayManager:
         with self._lock:
             existing_stream = self._deliveries.get(key)
         is_busy = bool(getattr(controller, "busy", False))
-        retrying = bool(
-            (existing_stream is not None and existing_stream.is_retrying)
-            or getattr(controller, "retry", None)
-        )
-        now = time.monotonic()
-        asked_at = float(getattr(controller, "asked_at", 0.0) or 0.0)
-        running_for = max(
-            (now - existing_stream.started_at) if existing_stream is not None else 0.0,
-            (time.time() - asked_at) if asked_at > 0 else 0.0,
-        )
-        ctrl_lock = getattr(controller, "lock", None)
-        if ctrl_lock is not None:
-            with ctrl_lock:
-                snap_turn_text = str(getattr(controller, "active_turn_text", "") or "")
-                snap_tool_count = int(getattr(controller, "active_tool_count", 0) or 0)
-                snap_recent_steps = list(getattr(controller, "active_recent_steps", None) or ())
-        else:
-            snap_turn_text = str(getattr(controller, "active_turn_text", "") or "")
-            snap_tool_count = int(getattr(controller, "active_tool_count", 0) or 0)
-            snap_recent_steps = list(getattr(controller, "active_recent_steps", None) or ())
+        ctx = self._snapshot_busy_context(controller, existing_stream)
+        retrying = bool(ctx.get("retrying"))
+        running_for = float(ctx.get("elapsed_s") or 0.0)
+        snap_turn_text = str(ctx.get("turn_text") or "")
+        snap_tool_count = int(ctx.get("tool_count") or 0)
+        snap_recent_steps = list(ctx.get("recent_steps") or ())
+        snap_doing = ctx.get("doing") if isinstance(ctx.get("doing"), dict) else None
+        snap_reasoning = str(ctx.get("reasoning") or "")
+        snap_side_exchanges = list(ctx.get("recent_side_exchanges") or ())
 
+        is_peer_bot = bool(getattr(msg, "is_bot", False))
+        is_fast_human_busy = (
+            not is_peer_bot
+            and (triage.is_pure_status_query(raw_text) or bool(triage.classify_meta_communication(raw_text)))
+        )
         has_triage_backend = (getattr(controller, "agent", None) is not None or self._triage_fn is not None)
         should_triage = (
             is_busy
             and self._resolve_busy_triage()
-            and not retrying
             and not images
             and not file_notes
             and bool(raw_text)
             and has_triage_backend
-            and (running_for >= _TRIAGE_MIN_BUSY_S or snap_tool_count >= 1)
+            and (
+                (not retrying and (running_for >= _TRIAGE_MIN_BUSY_S or snap_tool_count >= 1))
+                or is_fast_human_busy
+            )
         )
         if should_triage:
             reacted_ok, thinking_emoji, thinking_rid = self._add_thinking_reaction(
@@ -2093,6 +2388,11 @@ class GatewayManager:
                     "snap_turn_text": snap_turn_text,
                     "snap_tool_count": snap_tool_count,
                     "snap_recent_steps": snap_recent_steps,
+                    "snap_doing": snap_doing,
+                    "snap_reasoning": snap_reasoning,
+                    "snap_elapsed_s": running_for,
+                    "snap_retrying": retrying,
+                    "snap_side_exchanges": snap_side_exchanges,
                     "reacted_ok": reacted_ok,
                     "thinking_emoji": thinking_emoji,
                     "thinking_rid": thinking_rid,
