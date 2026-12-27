@@ -139,6 +139,36 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Human-Like Multi-Task Smoothness, Fast-Track Triage & Proactive Check-Ins (`v0.2.28`)
+
+- **Heavy-work offloading guidance**: `SELF.md` principle #8 (`DEFAULT_SELF_MD` / `DEFAULT_SELF_MD_EN`)
+  guides Ray to answer light questions directly in the main chat and delegate slow, multi-step blocking jobs
+  via `ray worker spawn` so foreground conversation stays responsive and natural.
+- **Active background worker board & 6-way busy routing**: `GatewayManager._active_workers_snapshot()` feeds
+  up to 6 live (`queued`/`running`) workers into busy triage and panoramic status fast-paths.
+  `triage.classify_and_maybe_reply()` routes human messages across `quick_reply`, `steer`, `steer_worker`,
+  `spawn_worker` (`handback="always"`), `interrupt`, and `defer` with safe degradation to `defer` on
+  invalid IDs, empty prompts, or worker errors. PR #17 peer-bot redlines remain enforced: peer bots are
+  clamped to `defer`/`queue` and never trigger `interrupt`, `steer_worker`, `spawn_worker`, busy coalescing,
+  or proactive check-ins.
+- **Dedicated fast-track triage model & hot configuration**: configure `assistant.json["triage"]`
+  (`profile`, `model`, `timeout_s`=12 within `3–45s`, `proactive_checkin_s`=45 or `0`/`off` within `15–600s`)
+  with env overrides (`FREEHAND_TRIAGE_PROFILE`, `FREEHAND_TRIAGE_MODEL`, `FREEHAND_TRIAGE_TIMEOUT_S`,
+  `FREEHAND_PROACTIVE_CHECKIN_S`). Manage live without restart via owner-only
+  `/triage [model|timeout|checkin|reset]`, `ray model --triage-model` / `--clear-triage-model`, and
+  non-blocking `ray doctor --json` `"triage"` telemetry.
+- **Busy short-burst coalescing & zero-delay natural `interrupt`**: rapid consecutive short human bubbles
+  while busy coalesce inside `_busy_bursts` (`min(debounce_s, 1.2s)`) into a single triage call and reply,
+  flush immediately when the foreground turn finishes early, and cancel cleanly on `/stop` or shutdown.
+  Explicit natural-language stop requests bypass coalescing immediately and call `controller.interrupt()`
+  without enqueuing a follow-up turn.
+- **Same-persona anti-repeat side notes & proactive long-task check-ins**: `triage.load_persona_cue()` keeps
+  side-channel replies aligned with `SELF.md`, `Controller` wraps flushed side-channel records under
+  `[harness] [Side Q&A handled while busy]` strictly between turns to prevent re-answering, and
+  `Controller.long_running_snapshot()` drives natural single-sentence check-ins on stalled/retrying turns
+  inside the existing delivery loop (cooldown `>= max(proactive_checkin_s * 1.8, 90s)`, max 2 per turn,
+  `0`/`off` to disable).
+
 ### Natural Busy-Turn Conversation, Status Fast Path & Anti-Missteer Guard (`v0.2.27`)
 
 - **Zero-latency status fast path**: pure status/progress questions (e.g., `你在干什么`, `进展怎么样`, `到哪一步了`,
