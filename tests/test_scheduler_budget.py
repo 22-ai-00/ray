@@ -1309,3 +1309,183 @@ def test_worker_register_finalize_hook_terminal_race_and_chaining(tmp_path):
         assert late == ["canceled"]
     finally:
         wm.shutdown()
+
+
+def test_schedule_profile_migration_validation_cli_and_routing(tmp_path, capsys):
+    """Worker schedules support --profile routing, migration, CLI set/clear, and failover-isolated metadata."""
+    from freehand import cli as cli_mod
+    from freehand import session as session_mod
+    from freehand.assistant import providers as assistant_providers
+
+    main_hits: list[str] = []
+    fast_hits: list[str] = []
+
+    def main_handler(body):
+        main_hits.append(str(body.get("model") or ""))
+        return {"content": "MAIN_PROFILE_REPLY"}
+
+    def fast_handler(body):
+        fast_hits.append(str(body.get("model") or ""))
+        return {"content": "FAST_PROFILE_REPLY"}
+
+    main_srv = FakeChat([main_handler] * 8)
+    fast_srv = FakeChat([fast_handler] * 8)
+    httpd, hub, local, base = _start_hub_with_local(tmp_path)
+    try:
+        _configure_chat(main_srv.url)
+        _write_hub_json(base, hub.token)
+        home_root = hub.scheduler.db_path.parent
+        store = assistant_providers.ProviderStore(home_root=home_root)
+        store.add_profile(
+            "main-prof",
+            protocol="openai-chat",
+            api_base=main_srv.url,
+            model="main-model",
+            api_key="dummy-main-key",
+        )
+        store.use_profile("main-prof")
+        store.add_profile(
+            "fast-prof",
+            protocol="openai-chat",
+            api_base=fast_srv.url,
+            model="fast-model",
+            api_key="dummy-fast-key",
+        )
+
+        # Validation: unknown profile or non-worker target fails cleanly.
+        with pytest.raises(sched_mod.ScheduleError):
+            hub.scheduler.add_schedule(
+                name="bad-prof",
+                kind="heartbeat",
+                interval_s=3600.0,
+                prompt="hi",
+                profile="no-such-profile",
+            )
+        with pytest.raises(sched_mod.ScheduleError):
+            hub.scheduler.add_schedule(
+                name="bad-target-prof",
+                kind="heartbeat",
+                interval_s=3600.0,
+                prompt="hi",
+                target="notify",
+                profile="fast-prof",
+            )
+
+        # 1. CLI `cron add --profile fast-prof` persists and displays in list/show.
+        rc = cli_mod.main([
+            "cron", "add",
+            "--name", "fast-cron-job",
+            "--every", "3600",
+            "--prompt", "RUN_FAST_CRON",
+            "--profile", "fast-prof",
+            "--quiet",
+            "--json",
+        ])
+        assert rc == 0
+        added = json.loads(capsys.readouterr().out)
+        sid = added["id"]
+        assert added["profile"] == "fast-prof"
+
+        rc = cli_mod.main(["cron", "list"])
+        assert rc == 0
+        assert "profile=fast-prof" in capsys.readouterr().out
+
+        rc = cli_mod.main(["cron", "show", sid])
+        assert rc == 0
+        assert "Profile: fast-prof" in capsys.readouterr().out
+
+        # 2. Triggering the schedule routes exclusively to fast-prof and tags session worker_profile.
+        res1 = hub.scheduler.trigger_schedule(sid, trigger_kind="manual", force=True, wait=True, timeout=15.0)
+        assert res1["run"]["status"] == "completed"
+        assert res1["worker"]["profile"] == "fast-prof"
+        assert len(fast_hits) >= 1
+        assert main_hits == []
+        w_sid = res1["worker"]["session_id"]
+        meta = session_mod.info(session_mod.sessions_dir() / w_sid)
+        assert meta.get("worker_profile") == "fast-prof"
+
+        # 3. CLI `cron profile --clear` restores default active profile routing.
+        assert cli_mod.main(["cron", "profile", sid, "--clear", "--json"]) == 0
+        cleared = json.loads(capsys.readouterr().out)["schedule"]
+        assert cleared["profile"] is None
+
+        res2 = hub.scheduler.trigger_schedule(sid, trigger_kind="manual", force=True, wait=True, timeout=15.0)
+        assert res2["run"]["status"] == "completed"
+        assert res2["worker"]["profile"] is None
+        assert len(main_hits) >= 1
+
+        # 4. CLI `cron profile <id> fast-prof` re-binds; invalid flag combos exit 2.
+        assert cli_mod.main(["cron", "profile", sid, "fast-prof"]) == 0
+        assert "fast-prof" in capsys.readouterr().out
+        assert hub.scheduler.get_schedule(sid)["profile"] == "fast-prof"
+
+        assert cli_mod.main(["cron", "profile", sid]) == 2
+        capsys.readouterr()
+        assert cli_mod.main(["cron", "profile", sid, "fast-prof", "--clear"]) == 2
+        capsys.readouterr()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        main_srv.close()
+        fast_srv.close()
+
+
+def test_schedule_legacy_db_migration_adds_profile_column(tmp_path):
+    """Opening a pre-profile schedules.sqlite adds the nullable profile column cleanly."""
+    db_path = tmp_path / "schedules.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE schedules (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            expr TEXT NOT NULL DEFAULT '',
+            interval_s REAL,
+            run_at REAL,
+            watch_path TEXT NOT NULL DEFAULT '',
+            watch_state TEXT NOT NULL DEFAULT '',
+            webhook_token TEXT NOT NULL DEFAULT '',
+            prompt TEXT NOT NULL DEFAULT '',
+            check_cmd TEXT NOT NULL DEFAULT '',
+            require_output INTEGER NOT NULL DEFAULT 0,
+            check_timeout_s REAL NOT NULL DEFAULT 30.0,
+            target TEXT NOT NULL DEFAULT 'worker',
+            handback TEXT NOT NULL DEFAULT 'always',
+            cwd TEXT NOT NULL DEFAULT '',
+            model TEXT,
+            provider TEXT,
+            max_turns INTEGER,
+            max_cost_usd REAL,
+            notify_platform TEXT NOT NULL DEFAULT '',
+            notify_chat_id TEXT NOT NULL DEFAULT '',
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            next_run_at REAL,
+            last_run_at REAL,
+            last_status TEXT NOT NULL DEFAULT '',
+            last_error TEXT NOT NULL DEFAULT '',
+            run_count INTEGER NOT NULL DEFAULT 0,
+            skip_count INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+    now = time.time()
+    conn.execute(
+        """
+        INSERT INTO schedules (
+            id, name, kind, interval_s, prompt, target, handback, cwd, enabled, created_at, updated_at
+        ) VALUES ('sched-legacy01', 'legacy-job', 'heartbeat', 600, 'ping', 'worker', 'on_error', ?, 1, ?, ?)
+        """,
+        (str(tmp_path), now, now),
+    )
+    conn.commit()
+    conn.close()
+
+    sm = sched_mod.SchedulerManager(hub=None, db_path=db_path)
+    rec = sm.get_schedule("sched-legacy01")
+    assert rec["profile"] is None
+    cols = {r[1] for r in sqlite3.connect(str(db_path)).execute("PRAGMA table_info(schedules)").fetchall()}
+    assert "profile" in cols
