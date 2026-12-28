@@ -139,6 +139,20 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Single AI-Decided 1-Sentence Progress Sync (`v0.2.33`)
+
+- **At most 1 sync per long-running turn**: replaces the rigid 2nd check-in / 10-minute (`360s`/`600s`) retry-timer
+  state machine in `GatewayManager` with a single per-turn claim (`_proactive_checkin_done`), removing all canned
+  fallback calls from `manager.py` and `triage.py`.
+- **AI-decided `SKIP` or 1 casual summary sentence**: `generate_proactive_checkin_message` lets the fast triage
+  model decide whether a heads-up is actually helpful (`SKIP` -> `""`) or write one casual, informative sentence
+  matching the user's language and `SELF.md` persona cue without quoting the prompt, pasting raw truncated English
+  tool logs, or using robotic boilerplate.
+- **Silence beats filler**: stays silent on `SKIP` (without falling back to the main model), LLM failure, timeout,
+  unavailable client, `proactive_checkin_s <= 0`, peer-bot turns, recent side-channel interaction, model-initiated
+  `deliver_proactive` / `ray notify` to the same chat during the turn, or turn completion while the summary call
+  is in flight.
+
 ### Named Worker Provider Profiles, Isolated Failover & Runtime Facts (`v0.2.32`)
 
 - **Named profile routing (`--profile`)**: `ray worker spawn --profile <name>` (and `POST /api/assistant/workers`
