@@ -581,13 +581,23 @@ GITIGNORE_ENTRIES: tuple[str, ...] = (
     "sessions/",
     "epochs/",
     "workspace/",
+    "worktrees/",
     "rsi-worktrees/",
     "__pycache__/",
     "*.pyc",
     ".DS_Store",
 )
 
-_FORBIDDEN_DIRS = frozenset({"attachments", "logs", "sessions", "epochs", "workspace", "rsi-worktrees", "__pycache__"})
+_FORBIDDEN_DIRS = frozenset({
+    "attachments",
+    "logs",
+    "sessions",
+    "epochs",
+    "workspace",
+    "worktrees",
+    "rsi-worktrees",
+    "__pycache__",
+})
 _FORBIDDEN_FILE_PATTERNS = (
     "channels.json",
     "providers.json",
@@ -1949,8 +1959,8 @@ class AssistantHome:
             f"- `{cli_cmd} rollover [--force] [--json]`",
             "",
             "Background worker pool CLI (run via bash; non-blocking):",
-            f"- `{w_cli_cmd} spawn \"<task>\" [--title \"...\"] [--cwd <path>] [--model <m>] "
-            "[--max-turns N] [--max-cost USD] [--json]`",
+            f"- `{w_cli_cmd} spawn \"<task>\" [--title \"...\"] [--cwd <path>] [--profile <p>] [--model <m>] "
+            "[--worktree] [--branch <b>] [--max-turns N] [--max-cost USD] [--json]`",
             f"- `{w_cli_cmd} list [--status all|active|done] [--limit N] [--json]`",
             f"- `{w_cli_cmd} status <id> [--json]`",
             f"- `{w_cli_cmd} result <id> [--full] [--json]`",

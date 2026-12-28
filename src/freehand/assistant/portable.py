@@ -54,6 +54,7 @@ _EXCLUDED_DIRS = frozenset({
     "logs",
     "sessions",
     "workspace",
+    "worktrees",
     "rsi-worktrees",
     "__pycache__",
 })

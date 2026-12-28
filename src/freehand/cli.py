@@ -1650,6 +1650,12 @@ def cmd_worker(args: argparse.Namespace) -> int:
             payload["model"] = args.model
         if args.provider:
             payload["provider"] = args.provider
+        if getattr(args, "profile", None):
+            payload["profile"] = args.profile
+        if getattr(args, "worktree", False):
+            payload["worktree"] = True
+        if getattr(args, "branch", None):
+            payload["branch"] = args.branch
         if args.max_turns is not None:
             payload["max_turns"] = args.max_turns
         if args.max_cost is not None:
@@ -1664,6 +1670,11 @@ def cmd_worker(args: argparse.Namespace) -> int:
             print(json.dumps(rec, indent=2, ensure_ascii=False))
         else:
             print(f"Spawned worker {rec['id']} [{rec['status']}] — {rec['title']}")
+            if rec.get("profile"):
+                print(f"Profile: {rec['profile']}")
+            if rec.get("worktree_path"):
+                wt_branch = f" (branch {rec['worktree_branch']})" if rec.get("worktree_branch") else ""
+                print(f"Worktree: {rec['worktree_path']}{wt_branch}")
             if rec.get("session_id"):
                 print(f"Session: {rec['session_id']}")
         return 0
@@ -1741,6 +1752,11 @@ def cmd_worker(args: argparse.Namespace) -> int:
         print(f"Worker {rec['id']} — {rec['title']}")
         print(f"Status: {rec['status']}")
         print(f"CWD: {rec['cwd']}")
+        if rec.get("profile"):
+            print(f"Profile: {rec['profile']}")
+        if rec.get("worktree_path"):
+            wt_branch = f" (branch {rec['worktree_branch']})" if rec.get("worktree_branch") else ""
+            print(f"Worktree: {rec['worktree_path']}{wt_branch}")
         if rec.get("session_id"):
             print(f"Session: {rec['session_id']}")
         if rec.get("origin_platform") or rec.get("origin_chat_id"):
@@ -5386,6 +5402,15 @@ def main(argv: list[str] | None = None) -> int:
     wp.add_argument("--cwd", default=None)
     wp.add_argument("--model", default=None)
     wp.add_argument("--provider", default=None, choices=list(providers.PROVIDERS))
+    wp.add_argument("--profile", default=None,
+                    help=t("使用 providers.json 中已命名的模型配置（如 codex-sub / deepseek）",
+                           "named provider profile from providers.json (e.g. codex-sub, deepseek)"))
+    wp.add_argument("--worktree", action="store_true",
+                    help=t("自动创建隔离的 git worktree 与新分支，避免多 Worker 并行改代码冲突",
+                           "create an isolated git worktree and feature branch for this worker"))
+    wp.add_argument("--branch", default=None,
+                    help=t("配合 --worktree 指定新分支名（默认 ray/worker-<id>）",
+                           "feature branch name for --worktree (default: ray/worker-<id>)"))
     wp.add_argument("--max-turns", type=int, default=None)
     wp.add_argument("--max-cost", type=float, default=None)
     wp.add_argument("--origin-platform", default="")
