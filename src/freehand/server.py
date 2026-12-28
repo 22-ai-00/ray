@@ -372,11 +372,13 @@ class Hub:
                 if "/" in sid or sid in (".", "..") or not (d / "session.json").is_file():
                     raise ApiError(404, "No such session.")
                 info = session.info(d)
+                # Explicit --profile workers have their own primary and must not mutate hub.fallback_state.
+                fb_state = None if str(info.get("worker_profile") or "").strip() else self.fallback_state
                 self.controllers[sid] = Controller(
                     d,
                     Path(info.get("cwd") or self.cwd),
                     user_input=not bool(info.get("assistant_worker")),
-                    fallback_state=self.fallback_state,
+                    fallback_state=fb_state,
                     provider_store=self.providers,
                     bridge_info_fn=self._bridge_info,
                 )
