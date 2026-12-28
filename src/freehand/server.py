@@ -1585,6 +1585,7 @@ class Handler(BaseHTTPRequestHandler):
                     cwd=data.get("cwd"),
                     model=data.get("model"),
                     provider=data.get("provider"),
+                    profile=data.get("profile"),
                     max_turns=data.get("max_turns"),
                     max_cost_usd=data.get("max_cost_usd"),
                     notify_platform=str(data.get("notify_platform") or ""),
@@ -1620,6 +1621,8 @@ class Handler(BaseHTTPRequestHandler):
                     if raw_hb is None or (isinstance(raw_hb, str) and not raw_hb.strip()):
                         raise ApiError(400, "handback mode is required.")
                     return {"schedule": hub.scheduler.set_handback(sched_id, raw_hb)}
+                if action == "profile":
+                    return {"schedule": hub.scheduler.set_profile(sched_id, data.get("profile"))}
                 if action == "delete":
                     return hub.scheduler.delete_schedule(sched_id)
                 if action == "run":

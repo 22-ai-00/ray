@@ -28,6 +28,7 @@ from typing import Any, Callable
 from freehand import session
 from freehand.assistant import budget as budget_mod
 from freehand.assistant import home as assistant_home
+from freehand.assistant import providers as assistant_providers
 from freehand.assistant import workers as workers_mod
 from freehand.runtime import osutil, providers
 
@@ -75,6 +76,7 @@ CREATE TABLE IF NOT EXISTS schedules (
     cwd TEXT NOT NULL DEFAULT '',
     model TEXT,
     provider TEXT,
+    profile TEXT,
     max_turns INTEGER,
     max_cost_usd REAL,
     notify_platform TEXT NOT NULL DEFAULT '',
@@ -456,6 +458,22 @@ def _validate_schedule_handback(handback: Any, target: str) -> str:
     return mode
 
 
+def _validate_schedule_profile(profile: Any, target: str, *, home_root: Path) -> str | None:
+    if profile is None:
+        return None
+    if isinstance(profile, bool) or not isinstance(profile, str):
+        raise ScheduleError("Invalid profile name.")
+    raw = profile.strip()
+    if not raw:
+        return None
+    if target != "worker":
+        raise ScheduleError("profile routing is only supported for target='worker' schedules.")
+    try:
+        return assistant_providers.validate_profile_exists(raw, home_root=home_root)
+    except assistant_providers.ProviderError as exc:
+        raise ScheduleError(str(exc)) from None
+
+
 def _row_to_schedule(row: sqlite3.Row, *, include_secret: bool = False) -> dict[str, Any]:
     try:
         metadata = json.loads(row["metadata_json"] or "{}")
@@ -466,6 +484,7 @@ def _row_to_schedule(row: sqlite3.Row, *, include_secret: bool = False) -> dict[
     keys = row.keys()
     raw_hb = row["handback"] if "handback" in keys else None
     handback = str(raw_hb or DEFAULT_HANDBACK_MODE)
+    profile = row["profile"] if "profile" in keys else None
     out: dict[str, Any] = {
         "id": row["id"],
         "name": row["name"],
@@ -485,6 +504,7 @@ def _row_to_schedule(row: sqlite3.Row, *, include_secret: bool = False) -> dict[
         "cwd": row["cwd"],
         "model": row["model"],
         "provider": row["provider"],
+        "profile": profile,
         "max_turns": row["max_turns"],
         "max_cost_usd": row["max_cost_usd"],
         "notify_platform": row["notify_platform"],
@@ -984,6 +1004,9 @@ class SchedulerManager:
                             meta = {}
                         if isinstance(meta, dict) and meta.get("preset") == "living":
                             conn.execute("UPDATE schedules SET handback = 'on_error' WHERE id = ?", (row["id"],))
+            if "profile" not in cols:
+                with conn:
+                    conn.execute("ALTER TABLE schedules ADD COLUMN profile TEXT")
             self._migrate_legacy_living_presets(conn)
             self._initialized_path = path
         return conn
@@ -1391,6 +1414,7 @@ class SchedulerManager:
         cwd: str | Path | None = None,
         model: str | None = None,
         provider: str | None = None,
+        profile: str | None = None,
         max_turns: int | None = None,
         max_cost_usd: float | None = None,
         notify_platform: str = "",
@@ -1417,6 +1441,7 @@ class SchedulerManager:
         if clean_provider := (str(provider).strip() if provider else None):
             if clean_provider not in providers.PROVIDERS:
                 raise ScheduleError(f"Unknown provider {clean_provider!r}.")
+        clean_profile = _validate_schedule_profile(profile, clean_target, home_root=self.db_path.parent)
         clean_model = str(model).strip() if (model is not None and str(model).strip()) else None
 
         clean_max_turns: int | None = None
@@ -1496,9 +1521,9 @@ class SchedulerManager:
                     INSERT INTO schedules (
                         id, name, kind, expr, interval_s, run_at, watch_path, watch_state, webhook_token,
                         prompt, check_cmd, require_output, check_timeout_s, target, handback, cwd,
-                        model, provider, max_turns, max_cost_usd, notify_platform, notify_chat_id,
+                        model, provider, profile, max_turns, max_cost_usd, notify_platform, notify_chat_id,
                         metadata_json, enabled, next_run_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         sched_id,
@@ -1519,6 +1544,7 @@ class SchedulerManager:
                         resolved_cwd,
                         clean_model,
                         clean_provider,
+                        clean_profile,
                         clean_max_turns,
                         clean_max_cost,
                         str(notify_platform or "").strip(),
@@ -1599,6 +1625,25 @@ class SchedulerManager:
                 conn.execute(
                     "UPDATE schedules SET handback = ?, updated_at = ? WHERE id = ?",
                     (clean_handback, now, row["id"]),
+                )
+            updated = self._fetch_row_locked(conn, row["id"])
+        return _row_to_schedule(updated, include_secret=False)
+
+    def set_profile(self, sched_id: str, profile: str | None, *, now_ts: float | None = None) -> dict[str, Any]:
+        if not self.db_path.is_file():
+            raise ScheduleNotFoundError(f"No schedule matches {sched_id!r}.")
+        now = time.time() if now_ts is None else float(now_ts)
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            row = self._fetch_row_locked(conn, sched_id)
+            clean_profile = _validate_schedule_profile(
+                profile,
+                str(row["target"] or "worker"),
+                home_root=self.db_path.parent,
+            )
+            with conn:
+                conn.execute(
+                    "UPDATE schedules SET profile = ?, updated_at = ? WHERE id = ?",
+                    (clean_profile, now, row["id"]),
                 )
             updated = self._fetch_row_locked(conn, row["id"])
         return _row_to_schedule(updated, include_secret=False)
@@ -2134,10 +2179,20 @@ class SchedulerManager:
         budget_run_id = str(acq["run_id"])
         cwd_path = Path(sched["cwd"]) if sched.get("cwd") else assistant_home.workspace_dir()
         overrides: dict[str, Any] = {}
-        if sched.get("model"):
-            overrides["model"] = sched["model"]
+        if sched.get("profile"):
+            with contextlib.suppress(assistant_providers.ProviderError):
+                overrides.update(
+                    assistant_providers.resolve_profile_overrides(
+                        str(sched["profile"]),
+                        home_root=self.db_path.parent,
+                        model=(str(sched["model"]).strip() if sched.get("model") else None),
+                        start_bridge=False,
+                    )
+                )
         if sched.get("provider"):
             overrides["provider"] = sched["provider"]
+        if sched.get("model") and not overrides.get("model"):
+            overrides["model"] = sched["model"]
         session_cfg = session.new_config(cwd_path, interactive=True, overrides=overrides or None)
         eff_turns, eff_cost = budget_mod.per_run_limits(
             acq["remaining_cost_usd"],
@@ -2217,6 +2272,7 @@ class SchedulerManager:
                     handback=str(sched.get("handback") or DEFAULT_HANDBACK_MODE),
                     model=sched.get("model"),
                     provider=sched.get("provider"),
+                    profile=sched.get("profile"),
                     max_turns=eff_turns,
                     max_cost_usd=eff_cost,
                     on_finalize=on_finalize,

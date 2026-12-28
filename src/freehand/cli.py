@@ -2533,6 +2533,7 @@ def cmd_cron(args: argparse.Namespace) -> int:
             "cwd": str(Path(args.cwd).expanduser().resolve()) if args.cwd else "",
             "model": args.model,
             "provider": args.provider,
+            "profile": args.profile,
             "max_turns": args.max_turns,
             "max_cost_usd": args.max_cost,
             "notify_platform": args.notify_platform or "",
@@ -2594,8 +2595,9 @@ def cmd_cron(args: argparse.Namespace) -> int:
                 or s["kind"]
             )
             hb = f", handback={s['handback']}" if (s.get("handback") and s["handback"] != "always") else ""
+            prof = f", profile={s['profile']}" if s.get("profile") else ""
             last = f" last={s['last_status']}" if s.get("last_status") else ""
-            print(f"  {s['id']}  [{s['kind']}:{state}]  {s['name']}  ({spec}, target={s['target']}{hb}{last})")
+            print(f"  {s['id']}  [{s['kind']}:{state}]  {s['name']}  ({spec}, target={s['target']}{prof}{hb}{last})")
         return 0
 
     if action == "show":
@@ -2624,6 +2626,8 @@ def cmd_cron(args: argparse.Namespace) -> int:
             return 0
         print(f"Schedule {rec['id']} — {rec['name']} [{rec['kind']}:{'on' if rec['enabled'] else 'paused'}]")
         print(f"Target: {rec['target']}  Runs: {rec['run_count']}  Skips: {rec['skip_count']}")
+        if rec.get("profile"):
+            print(f"Profile: {rec['profile']}")
         if rec.get("handback") and rec["handback"] != "always":
             print(f"Handback: {rec['handback']}")
         if rec.get("expr"):
@@ -2699,6 +2703,40 @@ def cmd_cron(args: argparse.Namespace) -> int:
         else:
             rec = res.get("schedule") or res
             print(f"Schedule {rec['id']} handback is now {rec['handback']}.")
+        return 0
+
+    if action == "profile":
+        if args.clear and args.profile:
+            msg = "Cannot combine a profile name with --clear."
+            print(json.dumps({"error": msg}) if as_json else msg, file=sys.stderr)
+            return 2
+        if not args.clear and not (args.profile and args.profile.strip()):
+            msg = "Provide a profile name or pass --clear."
+            print(json.dumps({"error": msg}) if as_json else msg, file=sys.stderr)
+            return 2
+        target_profile = None if args.clear else args.profile.strip()
+        client = _try_hub()
+        if client is not None:
+            try:
+                res = client.request(
+                    f"/api/assistant/schedules/{urllib.parse.quote(args.id, safe='')}/profile",
+                    {"profile": target_profile},
+                )
+            except AttachError as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+        else:
+            try:
+                res = {"schedule": sched_mod.SchedulerManager(None).set_profile(args.id, target_profile)}
+            except sched_mod.ScheduleError as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            rec = res.get("schedule") or res
+            label = rec.get("profile") or "(default active profile)"
+            print(f"Schedule {rec['id']} profile is now {label}.")
         return 0
 
     if action == "run":
@@ -5703,6 +5741,9 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("--cwd", default=None)
     cp.add_argument("--model", default=None)
     cp.add_argument("--provider", default=None, choices=list(providers.PROVIDERS))
+    cp.add_argument("--profile", default=None,
+                    help=t("使用 providers.json 中已命名的模型配置（如 codex-sub / deepseek）",
+                           "named model profile from providers.json (e.g. codex-sub / deepseek)"))
     cp.add_argument("--max-turns", type=int, default=None)
     cp.add_argument("--max-cost", type=float, default=None)
     cp.add_argument("--notify-platform", default="")
@@ -5729,6 +5770,15 @@ def main(argv: list[str] | None = None) -> int:
                                           "update completion handback policy for a worker schedule"))
     cp.add_argument("id")
     cp.add_argument("mode", choices=["always", "on_error", "never"])
+    cp.add_argument("--json", action="store_true")
+    cp = cr.add_parser("profile", help=t("设置或清除 worker 定时任务的模型配置（profile）",
+                                         "set or clear the named model profile for a worker schedule"))
+    cp.add_argument("id")
+    cp.add_argument("profile", nargs="?", default=None,
+                    help=t("providers.json 中的已命名配置名", "named profile from providers.json"))
+    cp.add_argument("--clear", action="store_true",
+                    help=t("清除绑定，恢复跟随默认主模型配置",
+                           "clear profile override to follow active profile"))
     cp.add_argument("--json", action="store_true")
     cp = cr.add_parser("run", help=t("立即触发一个定时任务", "trigger a schedule immediately"))
     cp.add_argument("id")
