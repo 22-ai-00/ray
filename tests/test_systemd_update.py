@@ -408,7 +408,7 @@ def test_run_systemd_safe_update_same_cgroup_detached_and_env(tmp_path, monkeypa
     )
     assert res["detached"] is True
     assert res["waited"] is False
-    assert res["delay_s"] == 3.0
+    assert res["delay_s"] == 8.0
     assert res["units"] == ["freehand-gateway.service", "freehand-daemon.service"]
     assert res["transient_unit"].startswith("freehand-update-")
     assert res["transient_unit"].endswith(".service")
@@ -450,7 +450,7 @@ def test_run_systemd_safe_update_same_cgroup_detached_and_env(tmp_path, monkeypa
     script = cmd[sep + 3]
     assert str(fake_uv) in script
     assert str(venv_bin / "python") not in script
-    assert script.startswith("sleep 3.000\n")
+    assert script.startswith("sleep 8.000\n")
     assert script.index(" stop ") < script.index(str(fake_uv)) < script.index(" start ") < script.index("is-active")
 
     # Explicit delay=0.0 overrides default 3.0s delay inside same cgroup.
@@ -1773,3 +1773,198 @@ def test_detect_active_systemd_services_reads_manager_show_environment(tmp_path)
     )
     assert res_precomp_empty["verified_channels"] == []
     assert "channel_rc=0" not in cmds[-1][cmds[-1].index("--") + 3]
+
+
+def test_post_update_notify_script_delivery_best_effort_and_failure_branch(tmp_path):
+    """Verify post-update notification delivers on success/failure without altering update exit codes."""
+    import http.server
+    import json
+    import threading
+    received: list[tuple[str, dict]] = []
+    respond_500 = {"flag": False}
+
+    class _NotifyHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            received.append((self.headers.get("Authorization") or "", body))
+            if respond_500["flag"]:
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b'{"error":"boom"}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"delivered": True, "platform": "feishu"}).encode("utf-8"))
+
+        def log_message(self, _fmt, *_args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _NotifyHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        fh_home = tmp_path / "fh-home"
+        fh_home.mkdir()
+        (fh_home / "web.json").write_text(
+            json.dumps({"url": f"http://127.0.0.1:{port}", "token": "tok-notify-test"}),
+            encoding="utf-8",
+        )
+        fake_ctl = tmp_path / "fake-systemctl.sh"
+        fake_ctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_ctl.chmod(0o755)
+
+        ok_cmd = gw_service._build_post_update_notify_cmd(
+            sys.executable, fh_home, "Updated to v0.2.34", timeout_s=3
+        )
+        fail_cmd = gw_service._build_post_update_notify_cmd(
+            sys.executable, fh_home, "Update to v0.2.34 failed", timeout_s=3
+        )
+        assert ok_cmd is not None and fail_cmd is not None
+
+        # 1. Successful upgrade delivers success receipt and exits 0.
+        script_ok = gw_service._build_systemd_update_script(
+            ctl=str(fake_ctl),
+            scope="user",
+            units=["freehand-gateway.service"],
+            upgrade_cmd=["/bin/sh", "-c", "exit 0"],
+            delay_s=0.0,
+            notify_success_cmd=ok_cmd,
+            notify_failure_cmd=fail_cmd,
+        )
+        p_ok = subprocess.run(["/bin/sh", "-c", script_ok], capture_output=True, text=True, timeout=15)
+        assert p_ok.returncode == 0
+        assert "Post-update notification delivered." in p_ok.stdout
+        assert len(received) == 1
+        assert received[0][0] == "Bearer tok-notify-test"
+        assert received[0][1] == {"message": "Updated to v0.2.34", "channel": "auto"}
+
+        # 2. Failed upgrade (with service restarted) delivers failure receipt and preserves non-zero exit code.
+        received.clear()
+        script_fail = gw_service._build_systemd_update_script(
+            ctl=str(fake_ctl),
+            scope="user",
+            units=["freehand-gateway.service"],
+            upgrade_cmd=["/bin/sh", "-c", "exit 7"],
+            delay_s=0.0,
+            notify_success_cmd=ok_cmd,
+            notify_failure_cmd=fail_cmd,
+        )
+        p_fail = subprocess.run(["/bin/sh", "-c", script_fail], capture_output=True, text=True, timeout=15)
+        assert p_fail.returncode == 7
+        assert len(received) == 1
+        assert received[0][1] == {"message": "Update to v0.2.34 failed", "channel": "auto"}
+
+        # 3. Notify HTTP failure never breaks exit code 0 of a successful upgrade (best-effort).
+        received.clear()
+        respond_500["flag"] = True
+        ok_cmd_short = gw_service._build_post_update_notify_cmd(
+            sys.executable, fh_home, "Best-effort msg", timeout_s=1
+        )
+        script_be = gw_service._build_systemd_update_script(
+            ctl=str(fake_ctl),
+            scope="user",
+            units=["freehand-gateway.service"],
+            upgrade_cmd=["/bin/sh", "-c", "exit 0"],
+            delay_s=0.0,
+            notify_success_cmd=ok_cmd_short,
+        )
+        p_be = subprocess.run(["/bin/sh", "-c", script_be], capture_output=True, text=True, timeout=15)
+        assert p_be.returncode == 0
+        assert "Post-update notification skipped" in p_be.stderr
+
+        # 4. Non-loopback gateway URL in web.json is strictly refused.
+        bad_home = tmp_path / "bad-home"
+        bad_home.mkdir()
+        (bad_home / "web.json").write_text(
+            json.dumps({"url": "http://example.com:8080", "token": "tok"}),
+            encoding="utf-8",
+        )
+        bad_cmd = gw_service._build_post_update_notify_cmd(sys.executable, bad_home, "Blocked", timeout_s=1)
+        assert bad_cmd is not None
+        p_bad = subprocess.run(bad_cmd, capture_output=True, text=True, timeout=10)
+        assert p_bad.returncode == 1
+        assert "refused non-loopback" in p_bad.stderr
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_cli_update_wires_post_restart_notify_only_in_cgroup_unless_disabled(tmp_path, monkeypatch):
+    """In-cgroup `ray update` enables post-restart notify by default; --no-notify and outside-cgroup omit it."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    captured_calls: list[dict] = []
+
+    def fake_detect(*_args, **_kwargs):
+        return [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": flag["in_cgroup"]}]
+
+    def fake_safe_update(_services, _cmd, **kwargs):
+        captured_calls.append(dict(kwargs))
+        return {
+            "managed_by": "systemd",
+            "scope": "user",
+            "units": ["freehand-gateway.service"],
+            "in_same_cgroup": flag["in_cgroup"],
+            "detached": flag["in_cgroup"],
+            "waited": not flag["in_cgroup"],
+            "scheduled": True,
+            "transient_unit": "freehand-update-test.service",
+            "delay_s": 8.0 if flag["in_cgroup"] else 0.0,
+            "upgrade_cmd": ["uv", "tool", "install"],
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "journal_cmd": "journalctl --user -u freehand-update-test.service",
+            "verified_channels": ["feishu"],
+            "post_update_notify": bool(kwargs.get("notify_success_message")),
+        }
+
+    monkeypatch.setattr(gw_service, "detect_active_systemd_services", fake_detect)
+    monkeypatch.setattr(gw_service, "run_systemd_safe_update", fake_safe_update)
+
+    rel_meta = {
+        "version": "0.2.34",
+        "tag": "v0.2.34",
+        "release_url": "https://example.invalid/r",
+        "repo": "22-ai-00/ray",
+    }
+
+    # 1. In-cgroup default -> attaches bilingual success + failure notify messages.
+    flag = {"in_cgroup": True}
+    rc, _ = cli._dispatch_update_command(
+        ["uv", "tool", "install"],
+        delay_val=None,
+        no_wait=False,
+        no_notify=False,
+        release_meta=rel_meta,
+    )
+    assert rc == 0
+    assert "0.2.34" in captured_calls[-1].get("notify_success_message", "")
+    assert "0.2.34" in captured_calls[-1].get("notify_failure_message", "")
+
+    # 2. In-cgroup with --no-notify -> omits notify messages.
+    rc, _ = cli._dispatch_update_command(
+        ["uv", "tool", "install"],
+        delay_val=None,
+        no_wait=False,
+        no_notify=True,
+        release_meta=rel_meta,
+    )
+    assert rc == 0
+    assert "notify_success_message" not in captured_calls[-1]
+    assert "notify_failure_message" not in captured_calls[-1]
+
+    # 3. Outside-cgroup (interactive terminal) -> omits notify messages so terminal updates stay quiet.
+    flag = {"in_cgroup": False}
+    rc, _ = cli._dispatch_update_command(
+        ["uv", "tool", "install"],
+        delay_val=None,
+        no_wait=False,
+        no_notify=False,
+        release_meta=rel_meta,
+    )
+    assert rc == 0
+    assert "notify_success_message" not in captured_calls[-1]

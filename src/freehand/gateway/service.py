@@ -316,6 +316,63 @@ _SYSTEMD_CHANNEL_HEALTH_SCRIPT = (
     "        raise SystemExit(1)\n"
     "    time.sleep(0.5)\n"
 )
+_SYSTEMD_POST_UPDATE_NOTIFY_SCRIPT = (
+    "import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request\n"
+    "home = sys.argv[1]\n"
+    "timeout_s = max(1.0, float(sys.argv[2]))\n"
+    "message = sys.argv[3]\n"
+    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+    "def _scrub(text):\n"
+    "    s = ' '.join(str(text or '').split())\n"
+    "    s = re.sub(r'(?i)(bearer\\s+)\\S+', r'\\1[REDACTED]', s)\n"
+    "    s = re.sub(r'sk-[A-Za-z0-9_-]{8,}', '[REDACTED]', s)\n"
+    "    return s[:200]\n"
+    "payload = json.dumps({'message': message, 'channel': 'auto'}).encode('utf-8')\n"
+    "deadline = time.monotonic() + timeout_s\n"
+    "last_err = 'waiting for web.json'\n"
+    "while True:\n"
+    "    st = None\n"
+    "    try:\n"
+    "        with open(os.path.join(home, 'web.json'), encoding='utf-8') as f:\n"
+    "            st = json.load(f)\n"
+    "    except Exception as exc:\n"
+    "        last_err = 'web.json unavailable (' + type(exc).__name__ + ')'\n"
+    "    if isinstance(st, dict):\n"
+    "        base = str(st.get('url') or '').split('/?', 1)[0].rstrip('/')\n"
+    "        tok = str(st.get('token') or '')\n"
+    "        if base:\n"
+    "            parsed = urllib.parse.urlparse(base)\n"
+    "            if parsed.scheme != 'http' or parsed.hostname not in ('127.0.0.1', 'localhost', '::1'):\n"
+    "                sys.stderr.write('Post-update notify refused non-loopback gateway URL.\\n')\n"
+    "                raise SystemExit(1)\n"
+    "            if tok:\n"
+    "                try:\n"
+    "                    req = urllib.request.Request(\n"
+    "                        base + '/api/assistant/notify',\n"
+    "                        data=payload,\n"
+    "                        headers={\n"
+    "                            'Authorization': 'Bearer ' + tok,\n"
+    "                            'Content-Type': 'application/json',\n"
+    "                        },\n"
+    "                        method='POST',\n"
+    "                    )\n"
+    "                    with opener.open(req, timeout=5.0) as r:\n"
+    "                        body = json.loads(r.read() or b'{}')\n"
+    "                    if isinstance(body, dict) and body.get('delivered'):\n"
+    "                        sys.stdout.write('Post-update notification delivered.\\n')\n"
+    "                        raise SystemExit(0)\n"
+    "                    last_err = 'notify not delivered (' + _scrub(body) + ')'\n"
+    "                except urllib.error.HTTPError as exc:\n"
+    "                    last_err = 'notify HTTP ' + str(exc.code)\n"
+    "                except Exception as exc:\n"
+    "                    last_err = 'notify error (' + type(exc).__name__ + ')'\n"
+    "    if time.monotonic() >= deadline:\n"
+    "        sys.stderr.write('Post-update notification skipped: ' + last_err + '\\n')\n"
+    "        raise SystemExit(1)\n"
+    "    time.sleep(0.5)\n"
+)
+
+
 _RAY_STATUS_HEALTH_SH = (
     'ray_bin="$1"; timeout_s="$2"; shift 2\n'
     'elapsed=0\n'
@@ -2612,6 +2669,32 @@ def _build_channel_health_cmd(
     return None
 
 
+def _build_post_update_notify_cmd(
+    python_bin: str | None,
+    freehand_home: Path | str,
+    message: str,
+    *,
+    timeout_s: int = 15,
+    ray_bin: str | None = None,
+) -> list[str] | None:
+    clean_msg = str(message or "").strip()
+    if not clean_msg:
+        return None
+    wait_s = max(1, int(timeout_s))
+    if python_bin:
+        return [
+            str(python_bin),
+            "-c",
+            _SYSTEMD_POST_UPDATE_NOTIFY_SCRIPT,
+            str(freehand_home),
+            str(wait_s),
+            clean_msg,
+        ]
+    if ray_bin:
+        return [str(ray_bin), "notify", clean_msg, "--channel", "auto"]
+    return None
+
+
 def _build_systemd_update_script(
     *,
     ctl: str,
@@ -2622,6 +2705,8 @@ def _build_systemd_update_script(
     health_timeout_s: int = 20,
     upgrade_privdrop_prefix: Sequence[str] | None = None,
     channel_check_cmd: Sequence[str] | None = None,
+    notify_success_cmd: Sequence[str] | None = None,
+    notify_failure_cmd: Sequence[str] | None = None,
     cleanup_paths: Sequence[Path | str] | None = None,
 ) -> str:
     ctl_prefix = shlex.quote(ctl) if scope == "system" else f"{shlex.quote(ctl)} --user"
@@ -2684,6 +2769,24 @@ def _build_systemd_update_script(
             f"  {check_q} || channel_rc=$?",
             "fi",
         ])
+    if notify_success_cmd or notify_failure_cmd:
+        # Best-effort receipt delivery so detached self-updates always report back to the owner.
+        ok_cond = '[ "$upgrade_rc" -eq 0 ] && [ "$start_rc" -eq 0 ] && [ "$active_rc" -eq 0 ]'
+        if channel_check_cmd:
+            ok_cond += ' && [ "$channel_rc" -eq 0 ]'
+        lines.append(f"if {ok_cond}; then")
+        if notify_success_cmd:
+            ok_q = " ".join(shlex.quote(str(part)) for part in notify_success_cmd)
+            lines.append(f"  {ok_q} || true")
+        else:
+            lines.append("  :")
+        if notify_failure_cmd:
+            fail_q = " ".join(shlex.quote(str(part)) for part in notify_failure_cmd)
+            lines.extend([
+                'elif [ "$start_rc" -eq 0 ] && [ "$active_rc" -eq 0 ]; then',
+                f"  {fail_q} || true",
+            ])
+        lines.append("fi")
     lines.extend([
         'if [ "$upgrade_rc" -ne 0 ]; then',
         '  exit "$upgrade_rc"',
@@ -2715,6 +2818,8 @@ def run_systemd_safe_update(
     channels_path: Path | None = None,
     verify_channels: bool = True,
     wait_timeout_s: float = 600.0,
+    notify_success_message: str | None = None,
+    notify_failure_message: str | None = None,
     cleanup_paths: Sequence[Path | str] | None = None,
     runner: CommandRunner | None = None,
     env: dict[str, str] | None = None,
@@ -2768,7 +2873,7 @@ def run_systemd_safe_update(
         if not math.isfinite(effective_delay) or effective_delay < 0.0:
             raise ValueError(f"delay_s must be a non-negative finite number, got {delay_s!r}.")
     else:
-        effective_delay = 3.0 if in_same_cgroup else 0.0
+        effective_delay = 8.0 if in_same_cgroup else 0.0
     effective_wait = False if in_same_cgroup else (True if wait is None else bool(wait))
 
     sub_env = _build_systemd_env(resolved_scope, env=env)
@@ -2872,12 +2977,15 @@ def run_systemd_safe_update(
         else max((_CHANNEL_HEALTH_DEFAULT_TIMEOUTS.get(p, 30) for p in expected_channels), default=20)
     )
     channel_check_cmd: list[str] | None = None
+    notify_success_cmd: list[str] | None = None
+    notify_failure_cmd: list[str] | None = None
+    freehand_home_val = safe_setenv.get("FREEHAND_HOME") or auth.home()
     if expected_channels:
         sys_py = _resolve_system_python(safe_setenv, runner=runner)
         ray_bin = None if sys_py else _resolve_non_venv_binary("ray", safe_setenv)
         channel_check_cmd = _build_channel_health_cmd(
             sys_py,
-            safe_setenv.get("FREEHAND_HOME") or auth.home(),
+            freehand_home_val,
             expected_channels,
             timeout_s=effective_channel_timeout_s,
             sh_bin=sh_bin,
@@ -2889,6 +2997,22 @@ def run_systemd_safe_update(
                 "because neither a non-venv python3/python nor a non-venv `ray` binary was found. "
                 f"Refusing to skip channel verification; run manually:\n  {manual_cmd}"
             )
+        if notify_success_message:
+            notify_success_cmd = _build_post_update_notify_cmd(
+                sys_py,
+                freehand_home_val,
+                notify_success_message,
+                timeout_s=15,
+                ray_bin=ray_bin,
+            )
+        if notify_failure_message:
+            notify_failure_cmd = _build_post_update_notify_cmd(
+                sys_py,
+                freehand_home_val,
+                notify_failure_message,
+                timeout_s=15,
+                ray_bin=ray_bin,
+            )
     script = _build_systemd_update_script(
         ctl=ctl,
         scope=resolved_scope,
@@ -2898,6 +3022,8 @@ def run_systemd_safe_update(
         health_timeout_s=health_timeout_s,
         upgrade_privdrop_prefix=privdrop_prefix,
         channel_check_cmd=channel_check_cmd,
+        notify_success_cmd=notify_success_cmd,
+        notify_failure_cmd=notify_failure_cmd,
         cleanup_paths=cleanup_paths,
     )
 
@@ -2961,6 +3087,7 @@ def run_systemd_safe_update(
         "stderr": err,
         "journal_cmd": journal_cmd,
         "verified_channels": list(expected_channels) if channel_check_cmd else [],
+        "post_update_notify": bool(notify_success_cmd or notify_failure_cmd),
         "commands": [run_cmd],
     }
 

@@ -4498,11 +4498,42 @@ def _emit_update_json(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False))
 
 
+def _build_post_update_messages(release_meta: dict[str, str] | None) -> tuple[str, str]:
+    from freehand.assistant import i18n
+
+    lang = i18n.resolve_language()
+    target_ver = str((release_meta or {}).get("version") or "").strip()
+    if target_ver:
+        ok_msg = i18n.tr(
+            f"已完成自升级（v{RAY_VERSION} -> v{target_ver}），服务已重启并恢复连接。",
+            f"Self-update complete (v{RAY_VERSION} -> v{target_ver}). Service restarted and channels are connected.",
+            lang=lang,
+        )
+        fail_msg = i18n.tr(
+            f"自升级至 v{target_ver} 未成功，已尝试重启原服务，请查看升级日志。",
+            f"Self-update to v{target_ver} failed; attempted to restart the previous service. Check the update logs.",
+            lang=lang,
+        )
+    else:
+        ok_msg = i18n.tr(
+            "已完成自升级，服务已重启并恢复连接。",
+            "Self-update complete. Service restarted and channels are connected.",
+            lang=lang,
+        )
+        fail_msg = i18n.tr(
+            "自升级未成功，已尝试重启原服务，请查看升级日志。",
+            "Self-update failed; attempted to restart the previous service. Check the update logs.",
+            lang=lang,
+        )
+    return ok_msg, fail_msg
+
+
 def _dispatch_update_command(
     cmd: list[str],
     *,
     delay_val: float | None,
     no_wait: bool,
+    no_notify: bool = False,
     as_json: bool = False,
     cleanup_paths: list[Path] | None = None,
     release_meta: dict[str, str] | None = None,
@@ -4544,6 +4575,10 @@ def _dispatch_update_command(
             kwargs: dict[str, Any] = {"delay_s": delay_val, "wait": (not no_wait)}
             if detached_cleanup:
                 kwargs["cleanup_paths"] = detached_cleanup
+            if in_same_cgroup and not no_notify:
+                ok_msg, fail_msg = _build_post_update_messages(release_meta)
+                kwargs["notify_success_message"] = ok_msg
+                kwargs["notify_failure_message"] = fail_msg
             try:
                 res = gw_service.run_systemd_safe_update(active_services, cmd, **kwargs)
             except (RuntimeError, ValueError) as exc:
@@ -4631,6 +4666,7 @@ def cmd_update(args: argparse.Namespace | None) -> int:
         return 0
     delay_opt = getattr(args, "delay", None)
     no_wait = bool(getattr(args, "no_wait", False))
+    no_notify = bool(getattr(args, "no_notify", False))
     req_version = getattr(args, "version", None)
     force = bool(getattr(args, "force", False))
     check_only = bool(getattr(args, "check", False))
@@ -4753,6 +4789,7 @@ def cmd_update(args: argparse.Namespace | None) -> int:
             cmd,
             delay_val=delay_val,
             no_wait=no_wait,
+            no_notify=no_notify,
             as_json=as_json,
             install_method=mode,
         )
@@ -4868,6 +4905,7 @@ def cmd_update(args: argparse.Namespace | None) -> int:
             install_cmd,
             delay_val=delay_val,
             no_wait=no_wait,
+            no_notify=no_notify,
             as_json=as_json,
             cleanup_paths=cleanup_list,
             release_meta=target_release,
@@ -5922,8 +5960,8 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=None,
         help=t(
-            "停服前延迟秒数（默认：同 cgroup 内为 3.0，cgroup 外为 0.0）",
-            "seconds to wait before stopping services (default: 3.0 inside service cgroup, 0.0 outside)",
+            "停服前延迟秒数（默认：同 cgroup 内为 8.0，cgroup 外为 0.0）",
+            "seconds to wait before stopping services (default: 8.0 inside service cgroup, 0.0 outside)",
         ),
     )
     p.add_argument(
@@ -5932,6 +5970,14 @@ def main(argv: list[str] | None = None) -> int:
         help=t(
             "调度独立升级单元后立即返回（同 cgroup 内始终非阻塞）",
             "return immediately after scheduling the transient update unit (always non-blocking in-cgroup)",
+        ),
+    )
+    p.add_argument(
+        "--no-notify",
+        action="store_true",
+        help=t(
+            "关闭同 cgroup 自升级重启后的自动通道结果通知",
+            "disable automatic post-restart channel notification for in-cgroup self-updates",
         ),
     )
     p.set_defaults(func=cmd_update)
