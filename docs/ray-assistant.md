@@ -139,6 +139,22 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Daily Reflection Contiguous Cursor Sync & Bounded Output (`v0.2.31`)
+
+- **Contiguous covered-watermark sync for `light` cursor**: when a `daily` reflection succeeds with
+  `max_episode_id > 0`, `_advance_cursor()` advances `light.last_episode_id` monotonically across the
+  contiguous covered prefix of episodes in `(prev_light, daily_max_ep]` (episodes collected in the current
+  daily run or covered by a prior daily's gap-free horizon), preventing `light` from replaying stale pre-daily
+  backlog while keeping `light.runs` and `light.last_run_ts` untouched.
+- **Gap & truncation preservation via `covered_ts`**: `_collect_context("daily")` detects `MAX_DAILY_EPISODES`
+  truncation and persists `daily.covered_ts` only when a run is untruncated and leaves no uncovered episodes at
+  or before `now_ts` (omitting `"covered_ts"` from `_default_state()` so legacy `reflection.json` still falls
+  back to `last_run_ts`, while explicit `null` protects out-of-window, multi-day gap, and in-order/out-of-order
+  truncated episodes from ever being skipped). Worker-only daily runs (`max_episode_id == 0`) never regress
+  `light.last_episode_id`, and direct cursor calls without coverage context fail closed.
+- **Bounded-output reflection prompts**: reflection prompts (`zh` and `en`) now instruct the model to keep
+  batched bash reads/edits bounded so large file or log dumps do not exhaust the turn budget.
+
 ### Humanized & Restrained Long-Task Proactive Check-Ins (`v0.2.30`)
 
 - **Restrained default & widened bounds**: raises default `proactive_checkin_s` from `45s` to `180s` (3 minutes)
