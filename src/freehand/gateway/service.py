@@ -2980,9 +2980,16 @@ def run_systemd_safe_update(
     notify_success_cmd: list[str] | None = None
     notify_failure_cmd: list[str] | None = None
     freehand_home_val = safe_setenv.get("FREEHAND_HOME") or auth.home()
-    if expected_channels:
+    need_notify = bool(
+        (notify_success_message and str(notify_success_message).strip())
+        or (notify_failure_message and str(notify_failure_message).strip())
+    )
+    sys_py: str | None = None
+    ray_bin: str | None = None
+    if expected_channels or need_notify:
         sys_py = _resolve_system_python(safe_setenv, runner=runner)
         ray_bin = None if sys_py else _resolve_non_venv_binary("ray", safe_setenv)
+    if expected_channels:
         channel_check_cmd = _build_channel_health_cmd(
             sys_py,
             freehand_home_val,
@@ -2997,22 +3004,22 @@ def run_systemd_safe_update(
                 "because neither a non-venv python3/python nor a non-venv `ray` binary was found. "
                 f"Refusing to skip channel verification; run manually:\n  {manual_cmd}"
             )
-        if notify_success_message:
-            notify_success_cmd = _build_post_update_notify_cmd(
-                sys_py,
-                freehand_home_val,
-                notify_success_message,
-                timeout_s=15,
-                ray_bin=ray_bin,
-            )
-        if notify_failure_message:
-            notify_failure_cmd = _build_post_update_notify_cmd(
-                sys_py,
-                freehand_home_val,
-                notify_failure_message,
-                timeout_s=15,
-                ray_bin=ray_bin,
-            )
+    if notify_success_message:
+        notify_success_cmd = _build_post_update_notify_cmd(
+            sys_py,
+            freehand_home_val,
+            notify_success_message,
+            timeout_s=15,
+            ray_bin=ray_bin,
+        )
+    if notify_failure_message:
+        notify_failure_cmd = _build_post_update_notify_cmd(
+            sys_py,
+            freehand_home_val,
+            notify_failure_message,
+            timeout_s=15,
+            ray_bin=ray_bin,
+        )
     script = _build_systemd_update_script(
         ctl=ctl,
         scope=resolved_scope,

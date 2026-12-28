@@ -1968,3 +1968,46 @@ def test_cli_update_wires_post_restart_notify_only_in_cgroup_unless_disabled(tmp
     )
     assert rc == 0
     assert "notify_success_message" not in captured_calls[-1]
+
+
+def test_run_systemd_safe_update_builds_notify_without_external_channels(tmp_path, monkeypatch):
+    """Owner notifications must still be wired when no external channels are enabled."""
+    import json
+
+    fake_ch = tmp_path / "channels.json"
+    fake_ch.write_text(json.dumps({"channels": []}), encoding="utf-8")
+    recorded_cmds: list[list[str]] = []
+
+    def fake_which(name, path=None):
+        mapping = {
+            "systemctl": "/usr/bin/systemctl",
+            "systemd-run": "/usr/bin/systemd-run",
+            "sh": "/bin/sh",
+            "python3": "/usr/bin/python3",
+        }
+        return mapping.get(name)
+
+    def fake_runner(cmd, env=None, timeout=None):
+        recorded_cmds.append(list(cmd))
+        return 0, "", ""
+
+    monkeypatch.setattr(gw_service.shutil, "which", fake_which)
+    monkeypatch.setattr(gw_service, "_resolve_system_python", lambda _env, runner=None: "/usr/bin/python3")
+
+    res = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": True, "enabled_channels": []}],
+        ["/usr/bin/true"],
+        channels_path=fake_ch,
+        notify_success_message="Local update succeeded",
+        notify_failure_message="Local update failed",
+        runner=fake_runner,
+        env={"PATH": "/usr/bin:/bin", "FREEHAND_HOME": str(tmp_path), "XDG_RUNTIME_DIR": str(tmp_path)},
+    )
+    assert res["verified_channels"] == []
+    assert res["post_update_notify"] is True
+    assert recorded_cmds, "expected systemd-run invocation"
+    script_arg = recorded_cmds[-1][-1]
+    assert "Local update succeeded" in script_arg
+    assert "Local update failed" in script_arg
+    assert "/api/assistant/notify" in script_arg
+    assert "channel_rc" not in script_arg
