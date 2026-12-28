@@ -1166,7 +1166,7 @@ def test_worker_profile_failover_chain_and_runtime_facts(tmp_path, capsys):
         return {"content": "DEGRADED_TO_ACTIVE_OK"}
 
     srv_primary = FakeChat([primary_handler] * 8)
-    srv_broken = FakeChat([{"status": 500, "body": {"error": {"message": "upstream overloaded"}}}] * 8)
+    srv_broken = FakeChat([{"status": 500, "body": {"error": {"message": "upstream overloaded"}}}] * 16)
     srv_last = FakeChat([{"content": "LAST_RESORT_OK"}] * 4)
     httpd, hub, _local, base = _start_hub_with_local(tmp_path, max_workers=2)
     hub.workers.handback_coalesce_s = 0.05
@@ -1212,6 +1212,15 @@ def test_worker_profile_failover_chain_and_runtime_facts(tmp_path, capsys):
         assert rec["actual_model"] == "active-main-model"
         assert rec["failover_active"] is True
 
+        # Explicit --profile worker failover must use an isolated FallbackState and not pollute hub.fallback_state.
+        worker_ctrl = hub.controller(rec["session_id"])
+        assert worker_ctrl._fallback_state is not hub.fallback_state
+        fb_status = hub.fallback_state.status()
+        assert fb_status["degraded"] is False
+        assert fb_status["primary"] == ""
+        assert fb_status["active_fallback"] == ""
+        assert fb_status["degraded_profiles"] == []
+
         # Handback prompt transparently reports failover and actual model.
         assert len(handback_payloads) == 1
         assert "profile: `alt-broken` -> `active-main` (failover)" in handback_payloads[0]
@@ -1226,6 +1235,27 @@ def test_worker_profile_failover_chain_and_runtime_facts(tmp_path, capsys):
         out = capsys.readouterr().out
         assert "Profile: alt-broken -> active-main (failover)" in out
         assert "Model: active-main-model" in out
+
+        # Pre-existing foreground degradation must stay intact when an explicit --profile worker fails over.
+        hub.fallback_state.activate_fallback(
+            "active-main",
+            "last-resort",
+            cooldown_s=300.0,
+            reason="HTTP 503",
+        )
+        w2 = hub.workers.spawn(
+            "TRY_ALT_WHILE_FG_DEGRADED",
+            title="Failover worker 2",
+            cwd=tmp_path,
+            profile="alt-broken",
+            handback="never",
+        )
+        wait_until(lambda: hub.workers.get_worker(w2["id"])["status"] == "completed", timeout=15.0)
+        assert hub.fallback_state.is_primary_degraded("active-main") is True
+        fg_status = hub.fallback_state.status()
+        assert fg_status["primary"] == "active-main"
+        assert fg_status["active_fallback"] == "last-resort"
+        assert fg_status["degraded"] is True
     finally:
         httpd.shutdown()
         httpd.server_close()
