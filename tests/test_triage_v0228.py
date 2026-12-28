@@ -620,6 +620,8 @@ def test_generate_proactive_checkin_message_llm_persona_and_filters(tmp_path, mo
         assert fast_zh.requests[0].get("tools") == []
         seen_sys_zh.append(json.dumps(fast_zh.requests[0], ensure_ascii=False))
         assert "说话利落的伙伴 Ray" in seen_sys_zh[0]
+        assert "SKIP" in seen_sys_zh[0]
+        assert "第二次提醒" not in seen_sys_zh[0]
         assert len(main_unused.requests) == 0
 
         monkeypatch.setenv("RAY_LANG", "en")
@@ -634,11 +636,41 @@ def test_generate_proactive_checkin_message_llm_persona_and_filters(tmp_path, mo
         assert len(fast_en.requests) == 1
         assert fast_en.requests[0].get("model") == "mini-en"
         assert fast_en.requests[0].get("tools") == []
+        seen_sys_en = json.dumps(fast_en.requests[0], ensure_ascii=False)
+        assert "SKIP" in seen_sys_en
+        assert "second/stalled" not in seen_sys_en
         assert len(main_unused.requests) == 0
     finally:
         fast_zh.close()
         fast_en.close()
         main_unused.close()
+
+    # 1b. Fast profile returning SKIP returns "" immediately without calling main fallback server.
+    fast_skip = FakeChat([{"content": '"SKIP."'}])
+    main_skip_unused = FakeChat([{"content": "不该调用主模型。"}])
+    try:
+        store.add_profile("ci-skip", protocol="openai-chat", api_base=fast_skip.url, model="mini-s", api_key=fake_key)
+        ctrl_skip = SimpleNamespace(
+            dir=tmp_path / "ci-skip-sess",
+            agent=SimpleNamespace(cfg={
+                "provider": "openai-chat",
+                "model": "main-heavy",
+                "api_base": main_skip_unused.url,
+                "auth": "none",
+            }),
+        )
+        assert triage.generate_proactive_checkin_message(
+            ctrl_skip,
+            "整理一下日志",
+            elapsed_s=200.0,
+            lang="zh",
+            triage_config={"profile": "ci-skip", "timeout_s": 8.0},
+        ) == ""
+        assert len(fast_skip.requests) == 1
+        assert len(main_skip_unused.requests) == 0
+    finally:
+        fast_skip.close()
+        main_skip_unused.close()
 
     # 2. Strip <think>, markdown fences, and outer quotes.
     ctrl_r = SimpleNamespace(dir=tmp_path / "ci-runner", agent=None)
@@ -651,8 +683,26 @@ def test_generate_proactive_checkin_message_llm_persona_and_filters(tmp_path, mo
         ctrl_r, "配置自动备份", runner=lambda _p: wrapped
     ) == "正在跑备份脚本并核对目录，弄好马上发你。"
 
-    # 3. Post-filter rejections fall back cleanly to deterministic natural phrasing.
-    zh_fb = triage.build_proactive_checkin_message("帮我配置极空间和云盘的增量同步任务", lang="zh")
+    # 2b. AI SKIP variants all return "" cleanly (never treated as rejection or canned fallback).
+    skip_variants = (
+        "SKIP",
+        "skip",
+        "SKIP.",
+        '"SKIP."',
+        '"SKIP".',
+        "SKIP!",
+        "SKIP。",
+        "[SKIP]",
+        "SKIP: almost done",
+        "<think>快收尾了</think>\nSKIP",
+        "```\nSKIP.\n```",
+    )
+    for variant in skip_variants:
+        assert triage.generate_proactive_checkin_message(
+            ctrl_r, "配置自动备份", lang="zh", runner=lambda _p, v=variant: v
+        ) == "", f"expected '' for SKIP variant {variant!r}"
+
+    # 3. Post-filter rejections stay silent ("") instead of sending a canned fallback template.
     bad_zh_outputs = (
         "",
         "   ",
@@ -681,11 +731,8 @@ def test_generate_proactive_checkin_message_llm_persona_and_filters(tmp_path, mo
             lang="zh",
             runner=lambda _p, b=bad: b,
         )
-        assert res == zh_fb, f"expected fallback for {bad!r}, got {res!r}"
+        assert res == "", f"expected '' for {bad!r}, got {res!r}"
 
-    en_fb = triage.build_proactive_checkin_message(
-        "Please configure automated nightly backups to remote storage", lang="en"
-    )
     bad_en_outputs = (
         "Quick heads-up — still moving along.",
         "2 step(s) in, still running.",
@@ -702,9 +749,14 @@ def test_generate_proactive_checkin_message_llm_persona_and_filters(tmp_path, mo
             lang="en",
             runner=lambda _p, b=bad: b,
         )
-        assert res == en_fb, f"expected en fallback for {bad!r}, got {res!r}"
+        assert res == "", f"expected '' for {bad!r}, got {res!r}"
 
-    # 4. Timeout and HTTP 500 error fall back cleanly within budget.
+    # 3b. Unavailable client (agent=None, no profile/model) returns "".
+    assert triage.generate_proactive_checkin_message(
+        ctrl_r, "备份任务", lang="zh", triage_config={"profile": "", "model": ""}
+    ) == ""
+
+    # 4. Timeout and HTTP 500 error stay silent ("") within budget.
     release = threading.Event()
 
     def _slow_ci(_p: str) -> str:
@@ -717,7 +769,7 @@ def test_generate_proactive_checkin_message_llm_persona_and_filters(tmp_path, mo
     )
     release.set()
     assert (time.monotonic() - t0) < 1.0
-    assert timed == triage.build_proactive_checkin_message("备份任务", lang="zh")
+    assert timed == ""
 
     err_srv = FakeChat([("error", 500, {"error": {"message": "boom"}})])
     try:
@@ -731,7 +783,7 @@ def test_generate_proactive_checkin_message_llm_persona_and_filters(tmp_path, mo
             }),
         )
         err_res = triage.generate_proactive_checkin_message(err_ctrl, "备份任务", lang="zh", timeout_s=2.0)
-        assert err_res == triage.build_proactive_checkin_message("备份任务", lang="zh")
+        assert err_res == ""
     finally:
         err_srv.close()
 

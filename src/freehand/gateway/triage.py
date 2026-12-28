@@ -764,6 +764,16 @@ def _strip_checkin_wrappers(raw: str) -> str:
     return text
 
 
+_CHECKIN_SKIP_RE = re.compile(
+    r'^[\[(\'"“‘「『`]?skip[\])\'"”’」』`]?(?:[\s.。!！?？…]*$|[:\-—–]\s*)',
+    re.IGNORECASE,
+)
+
+
+def _is_checkin_skip(cleaned: str) -> bool:
+    return bool(cleaned and _CHECKIN_SKIP_RE.match(cleaned))
+
+
 def _echoes_active_turn(candidate: str, active_turn_text: str) -> bool:
     turn_norm = " ".join(str(active_turn_text or "").split()).lower()
     if not turn_norm:
@@ -874,14 +884,12 @@ def _build_proactive_checkin_prompts(
     *,
     zh: bool,
     elapsed_s: float = 0.0,
-    step_elapsed_s: float = 0.0,
     tool_name: str = "",
     doing: str = "",
     retrying: bool = False,
     recent_steps: list[str] | None = None,
     reasoning_summary: str = "",
     persona_cue: str = "",
-    checkin_index: int = 1,
 ) -> tuple[str, str]:
     turn_clip = _clip_line(asst_providers.redact_error_text(active_turn_text, limit=300), 260)
     doing_clip = _clip_line(asst_providers.redact_error_text(doing, limit=120), 100)
@@ -893,34 +901,31 @@ def _build_proactive_checkin_prompts(
         for s in (recent_steps or [])[-4:]
         if str(s or "").strip()
     ]
-    is_second = (
-        int(checkin_index or 1) >= 2
-        or float(step_elapsed_s or 0.0) >= 180.0
-        or float(elapsed_s or 0.0) >= 600.0
-    )
+    dur_hint = _format_duration_natural(elapsed_s, zh=zh) if float(elapsed_s or 0.0) > 0.0 else ""
 
     if zh:
-        sys_parts = ["你在替 Ray 给正在等待任务结果的主人发一句简短、自然的进度报平安。"]
+        sys_parts = ["你在替 Ray 判断是否需要给正在等待任务结果的主人同步一句简短进度，若需要则直接写出这句话。"]
         if persona_clip:
             sys_parts.append(f"人设与语气参考：\n{persona_clip}")
         sys_parts.append(
             "硬性要求：\n"
-            "- 只输出 1 句简短、口语、像真人同事一样的中文纯文本（不超过 160 字），不要 markdown、引号、<think> 或列表。\n"
-            "- 用日常语言概括当前具体在忙什么，并顺带安抚一句弄好马上发你。\n"
-            "- 严禁复述或引用用户原话（聊天软件自带引用头）。\n"
+            "- 先判断这句话是否有实际信息价值：如果目前没有具体进展可说、信息太少只能说空话、或看起来快收尾了，"
+            "直接只输出 `SKIP`（安静不打扰胜过凑字数）。\n"
+            "- 若值得同步，只输出 1 句简短、口语、有信息量的中文纯文本（不超过 160 字），"
+            "不要 markdown、引号、<think> 或列表。\n"
+            "- 用日常语言概括当前真实在忙什么，让对方知道进展；不要复述或引用用户原话（聊天软件自带引用头）。\n"
             "- 严禁在中文里夹杂原始或截断的英文工具描述/命令（如 Check if ZSpace...、Install rclone...、pytest -q）；"
             "只保留必要的专有工具名（如 rclone、pytest）并用自然中文说明动作。\n"
             "- 严禁客服/机器人模板词：跟你说一声、还在推进（约、已做 N 步、这一步已跑，也不要报精确的“约 X 分 Y 秒”。\n"
             "示例：\n"
             "- 常规：正在帮你装 rclone 和配极空间同步工具，弄好马上发你。\n"
             "- 重试：接口刚抖了一下，正在重试，稍等一会儿，弄好马上发你。\n"
-            "- 慢/第二次：这一步比预期慢了点，还在盯着跑，有进展第一时间跟你说。"
+            "- 无需同步：SKIP"
         )
-        stage = "连接重试中" if retrying else ("第二次提醒/步骤较慢" if is_second else "第一次进度提醒")
-        lines = [
-            f"状态阶段：{stage}",
-            f"用户原始需求（仅供理解上下文，严禁复述或引用）：{turn_clip or '（无）'}",
-        ]
+        lines = [f"当前状态：{'连接重试中' if retrying else '执行中'}"]
+        if dur_hint:
+            lines.append(f"已耗时参考（仅供判断是否需要同步，请勿照抄数字）：{dur_hint}")
+        lines.append(f"用户原始需求（仅供理解上下文，严禁复述或引用）：{turn_clip or '（无）'}")
         if doing_clip or tool_clip:
             lines.append(f"当前动作：{doing_clip or tool_clip}")
         if steps_clip:
@@ -929,27 +934,31 @@ def _build_proactive_checkin_prompts(
             lines.append(f"思考摘要：{reason_clip}")
         return "\n\n".join(sys_parts), "\n".join(lines)
 
-    sys_parts = ["You are writing one short, natural progress check-in from Ray to a user waiting on a long task."]
+    sys_parts = [
+        "You are deciding for Ray whether a brief progress heads-up is genuinely helpful for a waiting user, "
+        "and if so writing that single sentence."
+    ]
     if persona_clip:
         sys_parts.append(f"Persona & tone cue:\n{persona_clip}")
     sys_parts.append(
         "Strict rules:\n"
-        "- Output ONLY 1 short, casual, everyday English sentence in plain text (max 160 chars). "
+        "- First decide if a heads-up actually helps: if there is nothing concrete to share, too little context "
+        "to avoid fluff, or the task looks nearly done, reply ONLY `SKIP` (silence beats filler).\n"
+        "- Otherwise output ONLY 1 short, casual, informative English sentence in plain text (max 160 chars). "
         "No markdown, no outer quotes, no <think>, no bullet points.\n"
-        "- Briefly summarize what concrete work is happening right now and reassure them you'll send it when done.\n"
-        "- NEVER quote or repeat the user's original message (the chat app already renders a reply quote header).\n"
+        "- Summarize what is really happening right now in everyday language; NEVER quote or repeat the user's "
+        "original message (the chat app already renders a reply quote header).\n"
         "- NEVER paste raw tool names, CLI flags, or truncated step descriptions (e.g. Check if..., --flag).\n"
         "- NEVER use robotic boilerplate ('Quick heads-up', 'step(s) in', 'this step has taken', exact timers).\n"
         "Examples:\n"
         "- Normal: Still setting up rclone and the backup script — I'll send it over as soon as it's ready.\n"
         "- Retrying: Hit a quick connection hiccup — retrying now, I'll send it over as soon as it's ready.\n"
-        "- Slow/second: This part is taking a bit longer than usual — still watching it run and will update you soon."
+        "- Not helpful: SKIP"
     )
-    stage = "retrying connection" if retrying else ("second/stalled check-in" if is_second else "first check-in")
-    lines = [
-        f"Stage: {stage}",
-        f"Original request (context only — DO NOT repeat or quote): {turn_clip or '(none)'}",
-    ]
+    lines = [f"Status: {'retrying connection' if retrying else 'running'}"]
+    if dur_hint:
+        lines.append(f"Elapsed hint (for deciding only — DO NOT repeat exact timer): {dur_hint}")
+    lines.append(f"Original request (context only — DO NOT repeat or quote): {turn_clip or '(none)'}")
     if doing_clip or tool_clip:
         lines.append(f"Current action: {doing_clip or tool_clip}")
     if steps_clip:
@@ -978,20 +987,9 @@ def generate_proactive_checkin_message(
     checkin_index: int = 1,
     runner: Callable[[str], str] | None = None,
 ) -> str:
-    """Generate one natural proactive check-in via the fast triage model, falling back cleanly on failure."""
+    """Ask the fast triage model for SKIP ('') or one natural summary sentence; never fall back to templates."""
+    del step_elapsed_s, tool_count, checkin_index
     zh = _resolve_checkin_zh(active_turn_text, lang=lang)
-    eff_lang = "zh" if zh else "en"
-    fallback = build_proactive_checkin_message(
-        active_turn_text,
-        elapsed_s=elapsed_s,
-        step_elapsed_s=step_elapsed_s,
-        tool_name=tool_name,
-        doing=doing,
-        retrying=retrying,
-        tool_count=tool_count,
-        lang=eff_lang,
-        checkin_index=checkin_index,
-    )
     eff_triage_cfg = _normalize_triage_config(triage_config) if triage_config is not None else load_triage_config()
     cfg_cap = min(float(eff_triage_cfg["timeout_s"]), DEFAULT_PROACTIVE_CHECKIN_TIMEOUT_S)
     if timeout_s is not None:
@@ -1004,15 +1002,25 @@ def generate_proactive_checkin_message(
         active_turn_text,
         zh=zh,
         elapsed_s=elapsed_s,
-        step_elapsed_s=step_elapsed_s,
         tool_name=tool_name,
         doing=doing,
         retrying=retrying,
         recent_steps=recent_steps,
         reasoning_summary=reasoning_summary,
         persona_cue=eff_persona,
-        checkin_index=checkin_index,
     )
+
+    def _accept_or_skip(raw_reply: str) -> tuple[bool, str]:
+        if _is_checkin_skip(_strip_checkin_wrappers(raw_reply)):
+            return True, ""
+        cleaned = _sanitize_proactive_checkin_output(
+            raw_reply,
+            zh=zh,
+            active_turn_text=active_turn_text,
+            doing=doing,
+            recent_steps=recent_steps,
+        )
+        return (True, cleaned) if cleaned else (False, "")
 
     if runner is not None:
         reply_text, _reasoning, _kind = _invoke_single_text_call(
@@ -1023,22 +1031,16 @@ def generate_proactive_checkin_message(
             runner=runner,
         )
         if reply_text is None:
-            return fallback
-        cleaned = _sanitize_proactive_checkin_output(
-            reply_text,
-            zh=zh,
-            active_turn_text=active_turn_text,
-            doing=doing,
-            recent_steps=recent_steps,
-        )
-        if not cleaned:
-            _log_triage_failure("checkin_rejected", cfg={"provider": "runner", "model": "custom"})
-            return fallback
-        return cleaned
+            return ""
+        decided, text_out = _accept_or_skip(reply_text)
+        if decided:
+            return text_out
+        _log_triage_failure("checkin_rejected", cfg={"provider": "runner", "model": "custom"})
+        return ""
 
     attempts = _resolve_triage_attempts(controller, eff_triage_cfg)
     if not attempts:
-        return fallback
+        return ""
 
     started = time.monotonic()
     for idx, (label, cfg) in enumerate(attempts):
@@ -1058,15 +1060,9 @@ def generate_proactive_checkin_message(
             timeout_s=call_budget,
         )
         if reply_text is not None:
-            cleaned = _sanitize_proactive_checkin_output(
-                reply_text,
-                zh=zh,
-                active_turn_text=active_turn_text,
-                doing=doing,
-                recent_steps=recent_steps,
-            )
-            if cleaned:
-                return cleaned
+            decided, text_out = _accept_or_skip(reply_text)
+            if decided:
+                return text_out
             kind = "checkin_rejected"
             _log_triage_failure(kind, cfg=cfg, elapsed_ms=(time.monotonic() - started) * 1000.0)
         if not is_last:
@@ -1076,7 +1072,7 @@ def generate_proactive_checkin_message(
                 detail=f"{label} check-in failed ({kind}); retrying main model",
                 elapsed_ms=(time.monotonic() - started) * 1000.0,
             )
-    return fallback
+    return ""
 
 
 def _normalize_active_workers(active_workers: list[dict[str, Any]] | None) -> list[dict[str, Any]]:

@@ -629,98 +629,197 @@ def test_proactive_long_task_checkin_cooldown_cap_peer_suppression_and_off(tmp_p
     monkeypatch.setenv("RAY_LANG", "zh")
     monkeypatch.delenv("FREEHAND_PROACTIVE_CHECKIN_S", raising=False)
 
-    # 1. Default 180s threshold: 3.5-minute steadily progressing turn emits at most 1 clean natural check-in.
-    gw_def, ctrl_def, ad_def, st_def, _h_def = _setup_gw(
-        tmp_path / "default_35m", monkeypatch, lang="zh", live_turn_card=True
+    def _cfg_for(url: str) -> SimpleNamespace:
+        return SimpleNamespace(cfg={
+            "provider": "openai-chat",
+            "model": "mock-fast",
+            "api_base": url,
+            "auth": "none",
+        })
+
+    # 1. Unavailable client (agent=None) stays completely silent (zero canned fallback).
+    gw_none, ctrl_none, ad_none, _st_none, _h_none = _setup_gw(
+        tmp_path / "no_llm", monkeypatch, lang="zh", live_turn_card=True
     )
-    ctrl_def.agent = None
-    ctrl_def.asked_at = time.time() - 210.0
-    ctrl_def.current_tool_started_at = time.time() - 20.0
-    ctrl_def.last_activity_at = time.time() - 5.0
+    ctrl_none.agent = None
+    ctrl_none.asked_at = time.time() - 210.0
+    ctrl_none.current_tool_started_at = time.time() - 20.0
+    ctrl_none.last_activity_at = time.time() - 5.0
     try:
-        wait_until(lambda: len(ad_def.sent) == 1, timeout=2.5)
-        first_msg = ad_def.sent[0].text
-        assert "整理发布检查" not in first_msg
-        assert "跟你说一声" not in first_msg
-        assert "已做" not in first_msg
-        assert "{" not in first_msg
-
-        # Even if cooldown has long passed, a steadily progressing 3.5m turn never emits check-in #2.
-        with st_def._notice_lock:
-            st_def._last_proactive_checkin_at = time.monotonic() - 400.0
         time.sleep(0.55)
-        assert len(ad_def.sent) == 1
+        assert ad_none.sent == []
     finally:
-        gw_def.stop()
+        gw_none.stop()
 
-    # 2. Explicit 15s threshold for short/cooldown/retrying/cap/suppression/off/peer-bot tests.
-    assistant_home.update_triage_settings({"proactive_checkin_s": 15.0}, home_root=root)
-    gw, ctrl, ad, stream, _h = _setup_gw(tmp_path / "short", monkeypatch, lang="zh", live_turn_card=True)
-    ctrl.agent = None
+    # 2. 15-minute retrying turn emits strictly 1 AI 1-sentence summary (no 2nd check-in, only 1 LLM call).
+    llm_once = FakeChat([
+        {"content": "正在核对网关重连和回退日志，弄好马上发你。"},
+        {"content": "不该发出第二条进度消息。"},
+    ])
+    gw_15m, ctrl_15m, ad_15m, _st_15m, _h_15m = _setup_gw(
+        tmp_path / "fifteen_min", monkeypatch, lang="zh", live_turn_card=True
+    )
+    ctrl_15m.agent = _cfg_for(llm_once.url)
+    ctrl_15m.asked_at = time.time() - 950.0
+    ctrl_15m.current_tool_started_at = time.time() - 240.0
+    ctrl_15m.last_activity_at = time.time() - 5.0
+    ctrl_15m.retry = {"attempt": 2, "reason": "hiccup"}
+    try:
+        wait_until(lambda: len(ad_15m.sent) == 1, timeout=4.0)
+        first_msg = ad_15m.sent[0].text
+        assert first_msg == "正在核对网关重连和回退日志，弄好马上发你。"
+        assert "整理发布检查" not in first_msg
+        assert "pytest" not in first_msg
+        time.sleep(0.6)
+        assert len(ad_15m.sent) == 1
+        assert len(llm_once.requests) == 1
+    finally:
+        gw_15m.stop()
+        llm_once.close()
+
+    # 3. AI returning SKIP / skip / "SKIP." stays silent and calls LLM only once per turn.
+    assistant_home.update_triage_settings({"proactive_checkin_s": 15.0, "timeout_s": 8.0}, home_root=root)
+    for idx, skip_reply in enumerate(("SKIP", "skip", '"SKIP."')):
+        llm_skip = FakeChat([
+            {"content": skip_reply},
+            {"content": "不该重试第二次。"},
+        ])
+        gw_s, ctrl_s, ad_s, _st_s, _h_s = _setup_gw(
+            tmp_path / f"skip_{idx}", monkeypatch, lang="zh", live_turn_card=True
+        )
+        ctrl_s.agent = _cfg_for(llm_skip.url)
+        ctrl_s.asked_at = time.time() - 60.0
+        ctrl_s.current_tool_started_at = time.time() - 20.0
+        ctrl_s.last_activity_at = time.time() - 5.0
+        try:
+            wait_until(lambda: len(llm_skip.requests) == 1, timeout=4.0)
+            time.sleep(0.55)
+            assert ad_s.sent == []
+            assert len(llm_skip.requests) == 1
+        finally:
+            gw_s.stop()
+            llm_skip.close()
+
+    # 4. AI HTTP 500 failure and timeout stay silent (zero canned fallback, only 1 LLM call per turn).
+    llm_err = FakeChat([("error", 500, {"error": {"message": "boom"}})])
+    gw_e, ctrl_e, ad_e, _st_e, _h_e = _setup_gw(
+        tmp_path / "err_500", monkeypatch, lang="zh", live_turn_card=True
+    )
+    ctrl_e.agent = _cfg_for(llm_err.url)
+    ctrl_e.asked_at = time.time() - 60.0
+    try:
+        wait_until(lambda: len(llm_err.requests) == 1, timeout=4.0)
+        time.sleep(0.55)
+        assert ad_e.sent == []
+        assert len(llm_err.requests) == 1
+    finally:
+        gw_e.stop()
+        llm_err.close()
+
+    to_release = threading.Event()
+
+    def _slow_reply(_body):
+        to_release.wait(timeout=3.0)
+        return {"content": "超时后的消息不该发。"}
+
+    llm_to = FakeChat([_slow_reply])
+    gw_t, ctrl_t, ad_t, _st_t, _h_t = _setup_gw(
+        tmp_path / "timeout", monkeypatch, lang="zh", live_turn_card=True
+    )
+    ctrl_t.agent = _cfg_for(llm_to.url)
+    ctrl_t.asked_at = time.time() - 60.0
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(triage, "DEFAULT_PROACTIVE_CHECKIN_TIMEOUT_S", 0.25)
+            wait_until(lambda: len(llm_to.requests) == 1, timeout=4.0)
+            time.sleep(0.6)
+            assert ad_t.sent == []
+            assert len(llm_to.requests) == 1
+    finally:
+        to_release.set()
+        gw_t.stop()
+        llm_to.close()
+
+    # 5. Suppression rules: side exchange, deliver_proactive (pre-threshold & in-flight), off, peer bot.
+    llm_sup = FakeChat([{"content": "不该发送的同步消息。"}])
+    gw, ctrl, ad, stream, _h = _setup_gw(tmp_path / "sup", monkeypatch, lang="zh", live_turn_card=True)
+    ctrl.agent = _cfg_for(llm_sup.url)
     ctrl.asked_at = time.time() - 5.0
     ctrl.current_tool_started_at = time.time() - 5.0
     ctrl.last_activity_at = time.time() - 5.0
     try:
         time.sleep(0.4)
-        assert ad.sent == []
+        assert ad.sent == [] and llm_sup.requests == []
 
-        # Elapsed >= 15s triggers 1st check-in with natural phrasing (no prompt echo or robotic boilerplate).
-        ctrl.asked_at = time.time() - 50.0
-        ctrl.current_tool_started_at = time.time() - 20.0
-        ctrl.last_activity_at = time.time() - 18.0
-        wait_until(lambda: len(ad.sent) == 1, timeout=2.5)
-        assert "整理发布检查" not in ad.sent[0].text
-        assert "跟你说一声" not in ad.sent[0].text
-        assert "已做" not in ad.sent[0].text
-        assert "{" not in ad.sent[0].text
+        ctrl.asked_at = time.time() - 60.0
 
-        # Cooldown (< max(360, 2*threshold)) prevents immediate 2nd check-in even when retrying.
-        ctrl.retry = {"attempt": 1, "reason": "hiccup"}
-        time.sleep(0.45)
-        assert len(ad.sent) == 1
-
-        # After long cooldown (>= 360s) on a genuinely retrying turn, check-in #2 fires; 3rd capped at max 2/turn.
-        with stream._notice_lock:
-            stream._last_proactive_checkin_at = time.monotonic() - 370.0
-        wait_until(lambda: len(ad.sent) == 2, timeout=2.5)
-        assert "重试" in ad.sent[1].text
-        with stream._notice_lock:
-            stream._last_proactive_checkin_at = time.monotonic() - 400.0
-        time.sleep(0.5)
-        assert len(ad.sent) == 2
-        ctrl.retry = None
-
-        # Side-channel reply suppresses proactive check-in within threshold seconds.
-        with stream._notice_lock:
-            stream._proactive_checkin_count = 0
-            stream._last_proactive_checkin_at = 0.0
-            stream._last_side_interaction_at = 0.0
+        # Side-channel exchange suppresses sync for this turn.
         stream.record_busy_exchange("问下进展", "正在跑", "quick_reply")
         time.sleep(0.5)
-        assert len(ad.sent) == 2
+        assert ad.sent == [] and llm_sup.requests == []
 
-        # FREEHAND_PROACTIVE_CHECKIN_S=off disables check-ins immediately.
-        assert triage.load_triage_config(root)["proactive_checkin_s"] == 15.0
-        monkeypatch.setenv("FREEHAND_PROACTIVE_CHECKIN_S", "off")
-        assert triage.load_triage_config(root)["proactive_checkin_s"] == 0.0
+        # deliver_proactive to THIS chat suppresses sync for this turn.
         with stream._notice_lock:
-            stream._proactive_checkin_count = 0
-            stream._last_proactive_checkin_at = 0.0
-            stream._last_side_interaction_at = 0.0
+            stream._proactive_checkin_done = False
+            stream._suppress_checkin_turn = False
+        assert gw.deliver_proactive("feishu", "oc_dm", "模型主动汇报") is True
         time.sleep(0.5)
-        assert len(ad.sent) == 2
+        assert [m.text for m in ad.sent] == ["模型主动汇报"]
+        assert llm_sup.requests == []
+
+        # deliver_proactive to ANOTHER chat does NOT suppress oc_dm.
+        with stream._notice_lock:
+            stream._proactive_checkin_done = False
+            stream._suppress_checkin_turn = False
+        assert gw.deliver_proactive("feishu", "oc_other", "其他会话通知") is True
+        wait_until(lambda: any(m.chat_id == "oc_dm" and "不该发送的同步消息" in m.text for m in ad.sent), timeout=4.0)
+        assert len(llm_sup.requests) == 1
+
+        # FREEHAND_PROACTIVE_CHECKIN_S=off disables sync immediately.
+        monkeypatch.setenv("FREEHAND_PROACTIVE_CHECKIN_S", "off")
+        with stream._notice_lock:
+            stream._proactive_checkin_done = False
+            stream._suppress_checkin_turn = False
+        time.sleep(0.5)
+        assert len(llm_sup.requests) == 1
         monkeypatch.delenv("FREEHAND_PROACTIVE_CHECKIN_S", raising=False)
 
-        # Peer-bot turn suppresses proactive check-ins.
+        # Peer-bot turn suppresses sync.
         with stream._notice_lock:
             stream._turn_is_peer_bot = True
-            stream._proactive_checkin_count = 0
-            stream._last_proactive_checkin_at = 0.0
-            stream._last_side_interaction_at = 0.0
+            stream._proactive_checkin_done = False
+            stream._suppress_checkin_turn = False
         time.sleep(0.5)
-        assert len(ad.sent) == 2
+        assert len(llm_sup.requests) == 1
     finally:
         gw.stop()
+        llm_sup.close()
+
+    # 6. Model-initiated deliver_proactive while AI summary is in flight discards the summary.
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _inflight_summary(_body):
+        entered.set()
+        release.wait(timeout=3.0)
+        return {"content": "这条同步应该被主动消息取消。"}
+
+    llm_mid = FakeChat([_inflight_summary])
+    gw_m, ctrl_m, ad_m, _st_m, _h_m = _setup_gw(
+        tmp_path / "proactive_mid", monkeypatch, lang="zh", live_turn_card=True
+    )
+    ctrl_m.agent = _cfg_for(llm_mid.url)
+    ctrl_m.asked_at = time.time() - 60.0
+    try:
+        assert entered.wait(timeout=4.0)
+        assert gw_m.deliver_proactive("feishu", "oc_dm", "刚发了进度通知") is True
+        release.set()
+        time.sleep(0.5)
+        assert [m.text for m in ad_m.sent] == ["刚发了进度通知"]
+    finally:
+        release.set()
+        gw_m.stop()
+        llm_mid.close()
 
 
 def test_proactive_checkin_async_llm_persona_and_cancel_when_finished(tmp_path, monkeypatch):
@@ -791,13 +890,19 @@ def test_proactive_checkin_suppressed_by_inbound_human_message(tmp_path, monkeyp
     monkeypatch.setenv("RAY_LANG", "zh")
     assistant_home.update_triage_settings({"proactive_checkin_s": 15.0}, home_root=root)
 
+    llm = FakeChat([{"content": "这条不该发出。"}])
     gw, ctrl, ad, _stream, _h = _setup_gw(tmp_path / "inbound_sup", monkeypatch, lang="zh", live_turn_card=True)
-    ctrl.agent = None
+    ctrl.agent = SimpleNamespace(cfg={
+        "provider": "openai-chat",
+        "model": "mock-fast",
+        "api_base": llm.url,
+        "auth": "none",
+    })
     ctrl.asked_at = time.time() - 10.0
     ctrl.current_tool_started_at = time.time() - 5.0
     ctrl.last_activity_at = time.time() - 5.0
     try:
-        # Inbound human slash command records interaction timestamp, suppressing subsequent check-in.
+        # Inbound human slash command suppresses proactive sync for the remainder of the turn.
         res = gw.handle_inbound(InboundMessage(
             platform="feishu", chat_id="oc_dm", sender_id="ou_owner", is_dm=True,
             text="/status", message_id="om_stat_1",
@@ -807,8 +912,10 @@ def test_proactive_checkin_suppressed_by_inbound_human_message(tmp_path, monkeyp
         ctrl.asked_at = time.time() - 200.0
         time.sleep(0.6)
         assert len(ad.sent) == before_count
+        assert llm.requests == []
     finally:
         gw.stop()
+        llm.close()
 
 
 def test_triage_hot_config_and_real_controller_anti_repeat_side_note(tmp_path, monkeypatch):

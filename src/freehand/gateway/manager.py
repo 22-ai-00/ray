@@ -201,11 +201,7 @@ class _DeliveryStream:
         self._last_retry_notice_at: float = 0.0
         self._last_queued_notice_at: float = 0.0
         self._turn_is_peer_bot: bool = bool(is_peer_bot)
-        self._proactive_checkin_count: int = 0
-        self._last_proactive_checkin_at: float = 0.0
-        self._last_side_interaction_at: float = 0.0
-        self._last_side_or_checkin_at: float = 0.0
-        self._proactive_checkin_inflight_token: str = ""
+        self._proactive_checkin_done: bool = False
         self._suppress_checkin_turn: bool = False
         self._notice_lock = threading.Lock()
         self._thinking_emoji: str = str(getattr(adapter, "thinking_emoji", "THINKING") or "THINKING")
@@ -280,10 +276,9 @@ class _DeliveryStream:
             return False
 
     def record_side_interaction(self, now: float | None = None) -> None:
-        ts = time.monotonic() if now is None else float(now)
+        del now
         with self._notice_lock:
-            self._last_side_interaction_at = ts
-            self._last_side_or_checkin_at = ts
+            self._suppress_checkin_turn = True
 
     def record_busy_exchange(self, user_text: str, reply_text: str, route: str) -> None:
         clean_reply = str(reply_text or "").strip()
@@ -291,11 +286,9 @@ class _DeliveryStream:
             return
         clean_user = " ".join(str(user_text or "").split())[:160]
         clipped_reply = " ".join(clean_reply.split())[:220]
-        now_ts = time.monotonic()
         with self._notice_lock:
             self._last_busy_reply = clean_reply
-            self._last_side_interaction_at = now_ts
-            self._last_side_or_checkin_at = now_ts
+            self._suppress_checkin_turn = True
             self._recent_exchanges.append({
                 "user": clean_user,
                 "reply": clipped_reply,
@@ -491,11 +484,7 @@ class _DeliveryStream:
             self._last_retry_notice_at = 0.0
             with self._notice_lock:
                 self._last_queued_notice_at = 0.0
-                self._proactive_checkin_count = 0
-                self._last_proactive_checkin_at = 0.0
-                self._last_side_interaction_at = 0.0
-                self._last_side_or_checkin_at = 0.0
-                self._proactive_checkin_inflight_token = ""
+                self._proactive_checkin_done = False
                 self._suppress_checkin_turn = bool(in_handback or foreign_turn)
                 self._turn_is_peer_bot = False
                 self._active_turn_token = uuid.uuid4().hex[:12]
@@ -642,6 +631,14 @@ class _DeliveryStream:
                 or not getattr(self.controller, "busy", False)
             ):
                 return
+            with self._notice_lock:
+                if (
+                    self._closed
+                    or self._turn_is_peer_bot
+                    or self._suppress_checkin_turn
+                    or self._proactive_checkin_done
+                ):
+                    return
             try:
                 cfg = triage.load_triage_config()
                 threshold_s = float(
@@ -686,43 +683,20 @@ class _DeliveryStream:
                 step_elapsed_s = float(snap.get("step_elapsed_s") or 0.0)
             except (TypeError, ValueError):
                 return
-            retrying_flag = bool(snap.get("retrying") or self._retrying)
             if elapsed_s < threshold_s:
                 return
+            retrying_flag = bool(snap.get("retrying") or self._retrying)
             with self._notice_lock:
                 if (
                     self._closed
                     or self._turn_is_peer_bot
                     or self._suppress_checkin_turn
-                    or self._proactive_checkin_inflight_token == self._active_turn_token
+                    or self._proactive_checkin_done
                 ):
                     return
-                count = self._proactive_checkin_count
-                if count >= 2:
-                    return
-                if (
-                    self._last_side_interaction_at > 0.0
-                    and (now_mono - self._last_side_interaction_at) < threshold_s
-                ):
-                    return
-                if count == 1:
-                    min_cooldown_s = max(360.0, 2.0 * threshold_s)
-                    if (
-                        self._last_proactive_checkin_at <= 0.0
-                        or (now_mono - self._last_proactive_checkin_at) < min_cooldown_s
-                    ):
-                        return
-                    is_genuinely_long = (
-                        retrying_flag
-                        or step_elapsed_s >= max(180.0, threshold_s)
-                        or elapsed_s >= max(600.0, 3.0 * threshold_s)
-                    )
-                    if not is_genuinely_long:
-                        return
+                # Claim once before spawning so SKIP, errors, or missing LLM never retry on this turn.
+                self._proactive_checkin_done = True
                 turn_token = self._active_turn_token
-                self._proactive_checkin_inflight_token = turn_token
-                checkin_index = count + 1
-                side_snapshot_at = self._last_side_interaction_at
                 reply_to_snap = self.reply_to
             raw_doing = snap.get("doing")
             if isinstance(raw_doing, dict):
@@ -735,80 +709,38 @@ class _DeliveryStream:
             tool_count_int = int(snap.get("tool_count") or 0)
             recent_steps_list = [str(s) for s in (snap.get("recent_steps") or ()) if str(s or "").strip()]
             reasoning_str = str(snap.get("reasoning_summary") or "")
-            has_llm = bool(
-                getattr(self.controller, "agent", None) is not None
-                or cfg.get("profile")
-                or cfg.get("model")
-            )
 
             def _deliver_checkin() -> None:
                 try:
-                    try:
-                        if has_llm:
-                            msg_text = triage.generate_proactive_checkin_message(
-                                self.controller,
-                                turn_text,
-                                elapsed_s=elapsed_s,
-                                step_elapsed_s=step_elapsed_s,
-                                tool_name=tool_name_str,
-                                doing=doing_str,
-                                retrying=retrying_flag,
-                                tool_count=tool_count_int,
-                                recent_steps=recent_steps_list,
-                                reasoning_summary=reasoning_str,
-                                triage_config=cfg,
-                                checkin_index=checkin_index,
-                            )
-                        else:
-                            msg_text = triage.build_proactive_checkin_message(
-                                turn_text,
-                                elapsed_s=elapsed_s,
-                                step_elapsed_s=step_elapsed_s,
-                                tool_name=tool_name_str,
-                                doing=doing_str,
-                                retrying=retrying_flag,
-                                tool_count=tool_count_int,
-                                checkin_index=checkin_index,
-                            )
-                    except Exception:  # noqa: BLE001
-                        msg_text = triage.build_proactive_checkin_message(
-                            turn_text,
-                            elapsed_s=elapsed_s,
-                            step_elapsed_s=step_elapsed_s,
-                            tool_name=tool_name_str,
-                            doing=doing_str,
-                            retrying=retrying_flag,
-                            tool_count=tool_count_int,
-                            checkin_index=checkin_index,
-                        )
-                    if not msg_text:
-                        return
-                    now_done = time.monotonic()
-                    with self._notice_lock:
-                        if (
-                            self._closed
-                            or self._turn_is_peer_bot
-                            or self._suppress_checkin_turn
-                            or self._active_turn_token != turn_token
-                            or self._proactive_checkin_count >= 2
-                            or self._last_side_interaction_at > side_snapshot_at
-                            or (
-                                self._last_side_interaction_at > 0.0
-                                and (now_done - self._last_side_interaction_at) < threshold_s
-                            )
-                            or not bool(getattr(self.controller, "busy", False))
-                        ):
-                            return
-                        self._proactive_checkin_count += 1
-                        self._last_proactive_checkin_at = now_done
-                        self._last_side_or_checkin_at = now_done
-                    self._safe_send(
-                        OutboundMessage(chat_id=self.chat_id, text=msg_text, reply_to=reply_to_snap)
+                    msg_text = triage.generate_proactive_checkin_message(
+                        self.controller,
+                        turn_text,
+                        elapsed_s=elapsed_s,
+                        step_elapsed_s=step_elapsed_s,
+                        tool_name=tool_name_str,
+                        doing=doing_str,
+                        retrying=retrying_flag,
+                        tool_count=tool_count_int,
+                        recent_steps=recent_steps_list,
+                        reasoning_summary=reasoning_str,
+                        triage_config=cfg,
                     )
-                finally:
-                    with self._notice_lock:
-                        if self._proactive_checkin_inflight_token == turn_token:
-                            self._proactive_checkin_inflight_token = ""
+                except Exception:  # noqa: BLE001
+                    return
+                if not msg_text:
+                    return
+                with self._notice_lock:
+                    if (
+                        self._closed
+                        or self._turn_is_peer_bot
+                        or self._suppress_checkin_turn
+                        or self._active_turn_token != turn_token
+                        or not bool(getattr(self.controller, "busy", False))
+                    ):
+                        return
+                self._safe_send(
+                    OutboundMessage(chat_id=self.chat_id, text=msg_text, reply_to=reply_to_snap)
+                )
 
             threading.Thread(
                 target=_deliver_checkin,
@@ -867,11 +799,7 @@ class _DeliveryStream:
                             _reset_turn_state()
                         else:
                             with self._notice_lock:
-                                self._proactive_checkin_count = 0
-                                self._last_proactive_checkin_at = 0.0
-                                self._last_side_interaction_at = 0.0
-                                self._last_side_or_checkin_at = 0.0
-                                self._proactive_checkin_inflight_token = ""
+                                self._proactive_checkin_done = False
                                 self._suppress_checkin_turn = False
                                 self._active_turn_token = uuid.uuid4().hex[:12]
                         with self._notice_lock:
@@ -3479,6 +3407,18 @@ class GatewayManager:
                 raise
             except Exception:  # noqa: BLE001
                 continue
+        if sent:
+            with self._lock:
+                live_streams = [
+                    st for k, st in self._deliveries.items()
+                    if k[1] == platform and not st._closed
+                    and (
+                        (chat_id and k[2] == chat_id)
+                        or (not chat_id and reply_to and st.reply_to == reply_to)
+                    )
+                ]
+            for st in live_streams:
+                st.record_side_interaction()
         if isinstance(adapter, LocalAdapter) and sent:
             adapter.notify_done(chat_id)
         return sent
