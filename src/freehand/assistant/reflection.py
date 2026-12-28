@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _dt
+import math
 import sqlite3
 import threading
 import time
@@ -64,6 +65,11 @@ def _state_path(home_root: Path | None = None) -> Path:
     return root / "reflection.json"
 
 
+def _episodes_db_path(home_root: Path | None = None) -> Path:
+    root = Path(home_root).expanduser() if home_root is not None else assistant_home._resolve_home_path()
+    return root / "episodes.sqlite"
+
+
 def load_reflection_state(home_root: Path | None = None) -> dict[str, Any]:
     base = _default_state()
     raw = assistant_home._read_json(_state_path(home_root))
@@ -86,7 +92,13 @@ def _update_reflection_cursor(
 ) -> dict[str, Any]:
     with _REFLECTION_STATE_LOCK:
         latest = load_reflection_state(home_root)
-        merged = _advance_cursor(tier, latest, ctx, now_ts)
+        merged = _advance_cursor(
+            tier,
+            latest,
+            ctx,
+            now_ts,
+            episodes_db_path=_episodes_db_path(home_root),
+        )
         assistant_home.atomic_write_json(_state_path(home_root), merged, mode=0o600)
         return dict(merged[tier])
 
@@ -244,13 +256,22 @@ def _collect_context(tier: str, home: assistant_home.AssistantHome, state: dict[
             since_ts = max(float(last_run_ts), floor_ts)
         else:
             since_ts = max(day_start_ts, floor_ts)
-        eps = _collect_episodes_since_ts(home.episodes_db_path, since_ts, limit=MAX_DAILY_EPISODES)
+        fetched_eps = _collect_episodes_since_ts(
+            home.episodes_db_path,
+            since_ts,
+            limit=MAX_DAILY_EPISODES + 1,
+        )
+        episodes_truncated = len(fetched_eps) > MAX_DAILY_EPISODES
+        eps = fetched_eps[:MAX_DAILY_EPISODES]
         workers = _collect_workers_since_ts(home.workers_db_path, since_ts, limit=MAX_DAILY_WORKERS)
         has_activity = bool(eps or workers)
         return {
             "date": today.isoformat(),
             "week": week_key,
             "episodes": eps,
+            "collected_episode_ids": sorted(int(e["id"]) for e in eps),
+            "episodes_truncated": episodes_truncated,
+            "episodes_db_path": str(home.episodes_db_path),
             "max_episode_id": max((int(e["id"]) for e in eps), default=0),
             "workers": workers,
             "journals": [],
@@ -315,7 +336,8 @@ def build_reflection_prompt(
             "- 避免重复写入 MEMORY.md 或 USER.md 中已有的事实。\n"
             f"- 保持启动文件在字符预算内（SELF/USER/MAP ≤ {max_f}，MEMORY ≤ {max_m}），"
             "长细节下沉到 `topics/<slug>.md`。\n"
-            "- 合并读写命令并控制单次输出精简（避免整库/大文件全量回显），确保在轮次预算内完成更新并给出简短收尾回复。\n"
+            "- 合并读写命令并控制单次输出精简（避免整库/大文件全量回显），"
+            "确保在轮次预算内完成更新并给出简短收尾回复。\n"
             "- 不要修改助手家目录之外的无关文件。"
             f"{overflow_alert}"
         )
@@ -398,7 +420,8 @@ def build_reflection_prompt(
         "- Avoid duplicating facts already present in MEMORY.md or USER.md.\n"
         f"- Keep startup files within char budgets (SELF/USER/MAP <= {max_f}, MEMORY <= {max_m}); "
         "offload deep details to `topics/<slug>.md`.\n"
-        "- Batch reads and edits into concise, bounded-output commands (avoid dumping large files or full logs) so you finish and reply cleanly within the turn budget.\n"
+        "- Batch reads and edits into concise, bounded-output commands "
+        "(avoid dumping large files or full logs) so you finish and reply cleanly within the turn budget.\n"
         "- Do not modify unrelated files outside your assistant home."
         f"{overflow_alert_en}"
     )
@@ -471,9 +494,117 @@ def build_reflection_prompt(
     )
 
 
-def _advance_cursor(tier: str, state: dict[str, Any], ctx: dict[str, Any], now_ts: float) -> dict[str, Any]:
+def _prior_daily_covered_ts(daily_state: dict[str, Any], now_ts: float) -> float | None:
+    """Return prior daily's gap-free coverage horizon, falling back to last_run_ts for legacy state."""
+    raw = daily_state.get("covered_ts") if "covered_ts" in daily_state else daily_state.get("last_run_ts")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if math.isfinite(val) and 0.0 < val <= now_ts:
+            return val
+    return None
+
+
+def _extract_collected_episode_ids(ctx: dict[str, Any]) -> set[int] | None:
+    """Extract collected episode IDs from ctx, returning None when coverage info is absent."""
+    if "collected_episode_ids" in ctx and ctx["collected_episode_ids"] is not None:
+        return {int(ep_id) for ep_id in ctx["collected_episode_ids"]}
+    if "episodes" in ctx and isinstance(ctx["episodes"], (list, tuple)):
+        return {
+            int(ep["id"])
+            for ep in ctx["episodes"]
+            if isinstance(ep, dict) and ep.get("id") is not None
+        }
+    return None
+
+
+def _contiguous_covered_light_cursor(
+    db_path: Path,
+    *,
+    prev_light: int,
+    daily_max_ep: int,
+    collected_ids: set[int],
+    prev_covered_ts: float | None,
+) -> int:
+    """Advance light cursor only across the contiguous covered prefix in (prev_light, daily_max_ep]."""
+    if daily_max_ep <= prev_light or not db_path.is_file():
+        return prev_light
+    watermark = prev_light
+    try:
+        with contextlib.closing(_open_readonly(db_path)) as conn:
+            cursor = conn.execute(
+                """
+                SELECT id, timestamp
+                FROM episodes
+                WHERE id > ? AND id <= ?
+                ORDER BY id ASC
+                """,
+                (int(prev_light), int(daily_max_ep)),
+            )
+            for row in cursor:
+                ep_id = int(row["id"])
+                ep_ts = float(row["timestamp"])
+                covered = (
+                    ep_id in collected_ids
+                    or (prev_covered_ts is not None and ep_ts <= prev_covered_ts)
+                )
+                if not covered:
+                    break
+                watermark = ep_id
+    except (sqlite3.Error, OSError):
+        return prev_light
+    return watermark
+
+
+def _has_uncovered_episode_at_or_before(
+    db_path: Path,
+    *,
+    after_id: int,
+    until_ts: float,
+    collected_ids: set[int],
+    prev_covered_ts: float | None,
+) -> bool | None:
+    """Return True if any episode with id > after_id and timestamp <= until_ts is uncovered; None on error."""
+    if not db_path.is_file():
+        return False
+    try:
+        with contextlib.closing(_open_readonly(db_path)) as conn:
+            if prev_covered_ts is not None:
+                cursor = conn.execute(
+                    """
+                    SELECT id
+                    FROM episodes
+                    WHERE id > ? AND timestamp > ? AND timestamp <= ?
+                    """,
+                    (int(after_id), float(prev_covered_ts), float(until_ts)),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    SELECT id
+                    FROM episodes
+                    WHERE id > ? AND timestamp <= ?
+                    """,
+                    (int(after_id), float(until_ts)),
+                )
+            for row in cursor:
+                if int(row["id"]) not in collected_ids:
+                    return True
+    except (sqlite3.Error, OSError):
+        return None
+    return False
+
+
+def _advance_cursor(
+    tier: str,
+    state: dict[str, Any],
+    ctx: dict[str, Any],
+    now_ts: float,
+    *,
+    episodes_db_path: Path | None = None,
+) -> dict[str, Any]:
     updated = {k: dict(v) for k, v in state.items()}
     slot = updated.setdefault(tier, {})
+    prev_daily_covered = _prior_daily_covered_ts(slot, now_ts) if tier == "daily" else None
     slot["last_run_ts"] = now_ts
     slot["runs"] = int(slot.get("runs") or 0) + 1
     if tier == "light":
@@ -482,10 +613,42 @@ def _advance_cursor(tier: str, state: dict[str, Any], ctx: dict[str, Any], now_t
     elif tier == "daily":
         slot["last_date"] = ctx["date"]
         daily_max_ep = int(ctx.get("max_episode_id") or 0)
-        if daily_max_ep > 0:
-            light_slot = updated.setdefault("light", _default_state()["light"])
-            prev_light = int(light_slot.get("last_episode_id") or 0)
-            light_slot["last_episode_id"] = max(prev_light, daily_max_ep)
+        raw_db = episodes_db_path if episodes_db_path is not None else ctx.get("episodes_db_path")
+        db_path = Path(raw_db).expanduser() if raw_db is not None else None
+        collected_ids = _extract_collected_episode_ids(ctx)
+        light_slot = updated.get("light") or _default_state()["light"]
+        prev_light = int(light_slot.get("last_episode_id") or 0)
+        new_light = prev_light
+
+        if daily_max_ep > 0 and db_path is not None and collected_ids is not None:
+            new_light = _contiguous_covered_light_cursor(
+                db_path,
+                prev_light=prev_light,
+                daily_max_ep=daily_max_ep,
+                collected_ids=collected_ids,
+                prev_covered_ts=prev_daily_covered,
+            )
+            if new_light > prev_light:
+                target_light = updated.setdefault("light", _default_state()["light"])
+                target_light["last_episode_id"] = new_light
+
+        # Advance daily's coverage horizon only when untruncated and no uncovered episode remains <= now_ts.
+        if (
+            db_path is not None
+            and not bool(ctx.get("episodes_truncated"))
+            and (collected_ids is not None or daily_max_ep == 0)
+        ):
+            eff_collected = collected_ids if collected_ids is not None else set()
+            has_gap = _has_uncovered_episode_at_or_before(
+                db_path,
+                after_id=new_light,
+                until_ts=now_ts,
+                collected_ids=eff_collected,
+                prev_covered_ts=prev_daily_covered,
+            )
+            slot["covered_ts"] = now_ts if has_gap is False else prev_daily_covered
+        else:
+            slot["covered_ts"] = prev_daily_covered
     elif tier == "weekly":
         slot["last_week"] = ctx["week"]
     return updated

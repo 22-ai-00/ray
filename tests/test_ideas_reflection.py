@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import sqlite3
 import subprocess
 import threading
 
@@ -16,6 +17,7 @@ from freehand.assistant import home as assistant_home
 from freehand.assistant import ideas as ideas_mod
 from freehand.assistant import reflection
 from freehand.assistant import scheduler as sched_mod
+from freehand.assistant import workers as workers_mod
 from freehand.gateway.adapters.local import LocalAdapter
 from freehand.gateway.manager import GatewayManager
 from freehand.gateway.security import ChannelStore
@@ -387,12 +389,22 @@ def test_reflection_assistant_json_tier_max_turns_override():
 
 
 def test_reflection_daily_syncs_light_cursor_monotonically(tmp_path):
-    """Completed daily reflection advances light.last_episode_id so light never replays pre-daily episodes."""
+    """Steady-state prior daily lets a completed daily advance light without replaying pre-daily episodes."""
     home = AssistantHome()
     home.bootstrap()
     budget_mod.update_budget_config(home_root=home.root, unlimited=True)
     ep_store = episodes.EpisodeStore(home.episodes_db_path)
-    now = _dt.datetime(2026, 12, 26, 22, 0, tzinfo=_dt.timezone.utc).timestamp()
+    now = _dt.datetime(2026, 12, 26, 22, 0).timestamp()
+    prev_daily_ts = now - 86400
+
+    # Legacy prior completed daily state (no covered_ts key) with stuck light cursor at 0.
+    seed_state = reflection._default_state()
+    seed_state["daily"] = {
+        "last_date": _dt.datetime.fromtimestamp(prev_daily_ts).date().isoformat(),
+        "last_run_ts": prev_daily_ts,
+        "runs": 1,
+    }
+    reflection.save_reflection_state(home.root, seed_state)
 
     ep_old = ep_store.record_episode(
         session_id="s-old",
@@ -429,6 +441,7 @@ def test_reflection_daily_syncs_light_cursor_monotonically(tmp_path):
     # Daily sync must NOT fabricate light run count or last_run_ts.
     assert state["light"]["runs"] == 0
     assert state["light"]["last_run_ts"] is None
+    assert state["daily"]["covered_ts"] == now
 
     # Subsequent light reflection skips already-consolidated episodes instead of replaying ep_old.
     post_dry = reflection.run_reflection("light", dry_run=True, now_ts=now + 60)
@@ -447,14 +460,355 @@ def test_reflection_daily_syncs_light_cursor_monotonically(tmp_path):
     assert next_dry["would_run"] is True and next_dry["counts"]["episodes"] == 1
     assert "Fresh episode after daily." in next_dry["prompt"]
     assert "Old conversation from 4 days ago." not in next_dry["prompt"]
+    assert ep_after["id"] > ep_today["id"]
 
-    # Worker-only daily update (max_episode_id=0) never regresses light.last_episode_id.
+
+def test_reflection_daily_preserves_uncovered_gap_on_first_run():
+    """First-ever daily must not skip an older out-of-window episode, even on subsequent days."""
+    home = AssistantHome()
+    home.bootstrap()
+    budget_mod.update_budget_config(home_root=home.root, unlimited=True)
+    ep_store = episodes.EpisodeStore(home.episodes_db_path)
+    now = _dt.datetime(2026, 12, 26, 22, 0).timestamp()
+
+    ep_old = ep_store.record_episode(
+        session_id="s-old",
+        epoch_id=1,
+        turn_index=1,
+        user_text="Four-day-old uncovered episode.",
+        assistant_text="Done.",
+        timestamp=now - 4 * 86400,
+    )
+    ep_today = ep_store.record_episode(
+        session_id="s-today",
+        epoch_id=1,
+        turn_index=2,
+        user_text="Today episode.",
+        assistant_text="Logged.",
+        timestamp=now - 600,
+    )
+
+    srv = FakeChat([
+        {"content": "Day 1 daily completed."},
+        {"content": "Day 2 daily completed."},
+    ])
+    try:
+        _configure_chat(srv.url)
+        res1 = reflection.run_reflection("daily", now_ts=now)
+        assert res1["ok"] is True and res1["counts"]["episodes"] == 1
+        state1 = reflection.load_reflection_state(home.root)
+        assert state1["light"]["last_episode_id"] == 0
+        assert state1["daily"]["covered_ts"] is None
+
+        light_dry1 = reflection.run_reflection("light", dry_run=True, now_ts=now + 60)
+        assert light_dry1["would_run"] is True
+        assert light_dry1["counts"]["episodes"] == 2
+        assert "Four-day-old uncovered episode." in light_dry1["prompt"]
+
+        # Day 2 daily must still preserve covered_ts=None and keep ep_old eligible.
+        ep_store.record_episode(
+            session_id="s-day2",
+            epoch_id=1,
+            turn_index=3,
+            user_text="Day 2 episode.",
+            assistant_text="Logged.",
+            timestamp=now + 86400 - 600,
+        )
+        res2 = reflection.run_reflection("daily", now_ts=now + 86400)
+        assert res2["ok"] is True
+        state2 = reflection.load_reflection_state(home.root)
+        assert state2["light"]["last_episode_id"] == 0
+        assert state2["daily"]["covered_ts"] is None
+        assert ep_old["id"] < ep_today["id"]
+
+        light_dry2 = reflection.run_reflection("light", dry_run=True, now_ts=now + 86460)
+        assert light_dry2["would_run"] is True
+        assert "Four-day-old uncovered episode." in light_dry2["prompt"]
+    finally:
+        srv.close()
+
+
+def test_reflection_daily_advances_only_to_partial_covered_prefix():
+    """Daily advances light across episodes covered before prior daily and stops before an uncovered gap."""
+    home = AssistantHome()
+    home.bootstrap()
+    budget_mod.update_budget_config(home_root=home.root, unlimited=True)
+    ep_store = episodes.EpisodeStore(home.episodes_db_path)
+    now = _dt.datetime(2026, 12, 26, 22, 0).timestamp()
+    prev_daily_ts = now - 4 * 86400
+
+    seed_state = reflection._default_state()
+    seed_state["daily"] = {
+        "last_date": _dt.datetime.fromtimestamp(prev_daily_ts).date().isoformat(),
+        "last_run_ts": prev_daily_ts,
+        "runs": 1,
+    }
+    reflection.save_reflection_state(home.root, seed_state)
+
+    ep_covered = ep_store.record_episode(
+        session_id="s-covered",
+        epoch_id=1,
+        turn_index=1,
+        user_text="Covered before prior daily.",
+        assistant_text="Done.",
+        timestamp=prev_daily_ts - 3600,
+    )
+    ep_gap = ep_store.record_episode(
+        session_id="s-gap",
+        epoch_id=1,
+        turn_index=2,
+        user_text="Missed-day gap episode.",
+        assistant_text="Waiting.",
+        timestamp=now - 3 * 86400,
+    )
+    ep_today = ep_store.record_episode(
+        session_id="s-today",
+        epoch_id=1,
+        turn_index=3,
+        user_text="Today in-window episode.",
+        assistant_text="Logged.",
+        timestamp=now - 600,
+    )
+    assert ep_covered["id"] < ep_gap["id"] < ep_today["id"]
+
+    srv = FakeChat([{"content": "Daily completed."}])
+    try:
+        _configure_chat(srv.url)
+        res = reflection.run_reflection("daily", now_ts=now)
+        assert res["ok"] is True and res["counts"]["episodes"] == 1
+    finally:
+        srv.close()
+
+    state = reflection.load_reflection_state(home.root)
+    assert state["light"]["last_episode_id"] == ep_covered["id"]
+    assert state["light"]["runs"] == 0
+    assert state["light"]["last_run_ts"] is None
+    assert state["daily"]["covered_ts"] == prev_daily_ts
+
+    light_dry = reflection.run_reflection("light", dry_run=True, now_ts=now + 60)
+    assert light_dry["would_run"] is True
+    assert light_dry["counts"]["episodes"] == 2
+    assert "Covered before prior daily." not in light_dry["prompt"]
+    assert "Missed-day gap episode." in light_dry["prompt"]
+
+
+def test_reflection_daily_truncated_batch_preserves_omitted_episodes(tmp_path):
+    """Episodes omitted due to MAX_DAILY_EPISODES stay eligible for light across subsequent daily runs."""
+    home = AssistantHome()
+    home.bootstrap()
+    budget_mod.update_budget_config(home_root=home.root, unlimited=True)
+    ep_store = episodes.EpisodeStore(home.episodes_db_path)
+    now = _dt.datetime(2026, 12, 26, 22, 0).timestamp()
+
+    total = reflection.MAX_DAILY_EPISODES + 5
+    eps = [
+        ep_store.record_episode(
+            session_id="s-trunc",
+            epoch_id=1,
+            turn_index=i + 1,
+            user_text=f"Batch episode {i + 1}",
+            assistant_text="Ok.",
+            timestamp=now - 3600 + i * 10,
+        )
+        for i in range(total)
+    ]
+
+    srv = FakeChat([
+        {"content": "Day 1 truncated daily."},
+        {"content": "Day 2 daily after truncation."},
+    ])
+    try:
+        _configure_chat(srv.url)
+        res1 = reflection.run_reflection("daily", now_ts=now)
+        assert res1["ok"] is True
+        assert res1["counts"]["episodes"] == reflection.MAX_DAILY_EPISODES
+        state1 = reflection.load_reflection_state(home.root)
+        expected_cursor = eps[reflection.MAX_DAILY_EPISODES - 1]["id"]
+        assert state1["light"]["last_episode_id"] == expected_cursor
+        assert state1["daily"]["covered_ts"] is None
+
+        light_dry1 = reflection.run_reflection("light", dry_run=True, now_ts=now + 60)
+        assert light_dry1["would_run"] is True
+        assert light_dry1["counts"]["episodes"] == 5
+        assert f"Batch episode {reflection.MAX_DAILY_EPISODES + 1}" in light_dry1["prompt"]
+
+        ep_store.record_episode(
+            session_id="s-day2",
+            epoch_id=1,
+            turn_index=total + 1,
+            user_text="Next-day episode.",
+            assistant_text="Ok.",
+            timestamp=now + 86400 - 600,
+        )
+        res2 = reflection.run_reflection("daily", now_ts=now + 86400)
+        assert res2["ok"] is True
+        state2 = reflection.load_reflection_state(home.root)
+        assert state2["light"]["last_episode_id"] == expected_cursor
+        assert state2["daily"]["covered_ts"] is None
+    finally:
+        srv.close()
+
+    # Out-of-order truncation: newest-timestamp episode has the lowest id and is omitted by daily.
+    ooo_home = AssistantHome(tmp_path / "ooo")
+    ooo_home.bootstrap()
+    budget_mod.update_budget_config(home_root=ooo_home.root, unlimited=True)
+    ooo_store = episodes.EpisodeStore(ooo_home.episodes_db_path)
+    ooo_store.record_episode(
+        session_id="s-ooo",
+        epoch_id=1,
+        turn_index=1,
+        user_text="Newest-timestamp lowest-id omitted episode.",
+        assistant_text="Ok.",
+        timestamp=now - 10,
+    )
+    for i in range(reflection.MAX_DAILY_EPISODES):
+        ooo_store.record_episode(
+            session_id="s-ooo",
+            epoch_id=1,
+            turn_index=i + 2,
+            user_text=f"Earlier episode {i + 1}",
+            assistant_text="Ok.",
+            timestamp=now - 3600 + i * 10,
+        )
+
+    srv_ooo = FakeChat([{"content": "Out-of-order truncated daily."}])
+    try:
+        _configure_chat(srv_ooo.url)
+        res_ooo = reflection.run_reflection("daily", home_root=ooo_home.root, now_ts=now)
+        assert res_ooo["ok"] is True
+        assert res_ooo["counts"]["episodes"] == reflection.MAX_DAILY_EPISODES
+    finally:
+        srv_ooo.close()
+
+    ooo_state = reflection.load_reflection_state(ooo_home.root)
+    assert ooo_state["light"]["last_episode_id"] == 0
+    assert ooo_state["daily"]["covered_ts"] is None
+    ooo_light_dry = reflection.run_reflection("light", home_root=ooo_home.root, dry_run=True, now_ts=now + 60)
+    assert ooo_light_dry["would_run"] is True
+    assert "Newest-timestamp lowest-id omitted episode." in ooo_light_dry["prompt"]
+
+
+def test_reflection_daily_first_run_advances_when_all_episodes_in_window():
+    """First-ever daily advances cleanly when every episode > prev_light is in its collected batch."""
+    home = AssistantHome()
+    home.bootstrap()
+    budget_mod.update_budget_config(home_root=home.root, unlimited=True)
+    ep_store = episodes.EpisodeStore(home.episodes_db_path)
+    now = _dt.datetime(2026, 12, 26, 22, 0).timestamp()
+
+    ep_store.record_episode(
+        session_id="s-in",
+        epoch_id=1,
+        turn_index=1,
+        user_text="First in-window episode.",
+        assistant_text="Ok.",
+        timestamp=now - 1200,
+    )
+    ep2 = ep_store.record_episode(
+        session_id="s-in",
+        epoch_id=1,
+        turn_index=2,
+        user_text="Second in-window episode.",
+        assistant_text="Ok.",
+        timestamp=now - 600,
+    )
+
+    srv = FakeChat([{"content": "First daily covered all episodes."}])
+    try:
+        _configure_chat(srv.url)
+        res = reflection.run_reflection("daily", now_ts=now)
+        assert res["ok"] is True and res["counts"]["episodes"] == 2
+    finally:
+        srv.close()
+
+    state = reflection.load_reflection_state(home.root)
+    assert state["light"]["last_episode_id"] == ep2["id"]
+    assert state["light"]["runs"] == 0
+    assert state["light"]["last_run_ts"] is None
+    assert state["daily"]["covered_ts"] == now
+
+    post_dry = reflection.run_reflection("light", dry_run=True, now_ts=now + 60)
+    assert post_dry["would_run"] is False and post_dry["reason"] == "no_new_episodes"
+
+
+def test_reflection_daily_worker_only_and_fail_closed_direct_cursor_calls():
+    """Worker-only daily runs never regress light, and direct calls lacking coverage info fail closed."""
+    home = AssistantHome()
+    home.bootstrap()
+    budget_mod.update_budget_config(home_root=home.root, unlimited=True)
+    ep_store = episodes.EpisodeStore(home.episodes_db_path)
+    now = _dt.datetime(2026, 12, 26, 22, 0).timestamp()
+
+    ep1 = ep_store.record_episode(
+        session_id="s-light",
+        epoch_id=1,
+        turn_index=1,
+        user_text="Episode handled by light.",
+        assistant_text="Done.",
+        timestamp=now - 4 * 86400,
+    )
+
+    srv = FakeChat([
+        {"content": "Light done."},
+        {"content": "Worker-only daily done."},
+    ])
+    try:
+        _configure_chat(srv.url)
+        light_res = reflection.run_reflection("light", now_ts=now - 86400)
+        assert light_res["ok"] is True
+        light_before = reflection.load_reflection_state(home.root)["light"]
+        assert light_before["last_episode_id"] == ep1["id"]
+        assert light_before["runs"] == 1
+
+        with sqlite3.connect(home.workers_db_path) as conn:
+            conn.executescript(workers_mod._SCHEMA_SQL)
+            conn.execute(
+                "INSERT INTO workers(id, title, prompt, cwd, status, created_at, finished_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("w-daily-1", "Nightly job", "Check status", str(home.root), "completed", now - 600, now - 300),
+            )
+
+        daily_res = reflection.run_reflection("daily", now_ts=now)
+        assert daily_res["ok"] is True
+        assert daily_res["counts"] == {"episodes": 0, "workers": 1}
+        after_worker = reflection.load_reflection_state(home.root)
+        assert after_worker["light"] == light_before
+    finally:
+        srv.close()
+
+    # Direct worker-only cursor update (max_episode_id=0) never regresses light.last_episode_id.
     reflection._update_reflection_cursor(
         home.root,
         "daily",
         {"max_episode_id": 0, "date": "2026-12-27", "week": "2026-W52"},
         now + 86400,
     )
-    after_zero = reflection.load_reflection_state(home.root)
-    assert after_zero["light"]["last_episode_id"] == ep_today["id"]
-    assert ep_after["id"] > ep_today["id"]
+    assert reflection.load_reflection_state(home.root)["light"]["last_episode_id"] == ep1["id"]
+
+    # Direct _advance_cursor without db path or collected IDs fails closed.
+    base_state = reflection.load_reflection_state(home.root)
+    merged_no_db = reflection._advance_cursor(
+        "daily",
+        base_state,
+        {"max_episode_id": 99, "date": "2026-12-27"},
+        now + 86400,
+    )
+    assert merged_no_db["light"]["last_episode_id"] == ep1["id"]
+
+    # Direct _update_reflection_cursor without collected_episode_ids/episodes fails closed.
+    ep2 = ep_store.record_episode(
+        session_id="s-light",
+        epoch_id=1,
+        turn_index=2,
+        user_text="Uncovered direct-call episode.",
+        assistant_text="Ok.",
+        timestamp=now + 60,
+    )
+    assert ep2["id"] > ep1["id"]
+    reflection._update_reflection_cursor(
+        home.root,
+        "daily",
+        {"max_episode_id": ep2["id"], "date": "2026-12-26"},
+        now + 120,
+    )
+    assert reflection.load_reflection_state(home.root)["light"]["last_episode_id"] == ep1["id"]
