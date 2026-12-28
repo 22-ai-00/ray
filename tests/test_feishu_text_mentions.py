@@ -11,7 +11,9 @@ from freehand import cli, server
 from freehand.gateway.adapters.feishu import (
     FeishuAdapter,
     build_feishu_mention_text,
+    extract_inline_feishu_mentions,
     format_feishu_at_tag,
+    has_inline_feishu_mentions,
     is_valid_feishu_mention_id,
     parse_feishu_mention_spec,
     sanitize_feishu_at_name,
@@ -458,3 +460,194 @@ def test_gateway_manager_notify_owner_auto_reply_and_mentions_guards(tmp_path):
         assert tg_only.sent == []
     finally:
         feishu.stop()
+
+
+def test_extract_and_has_inline_feishu_mentions_code_awareness():
+    # Valid targets: ou_..., on_..., all, single quotes, uppercase tag, deduplicated in order.
+    assert extract_inline_feishu_mentions(
+        '<at user_id="ou_peer1">Peer 1</at> and <AT user_id=\'on_union2\'>U2</AT> '
+        'and <at user_id="all">All</at> and <at user_id="ou_peer1">Dup</at>'
+    ) == ["ou_peer1", "on_union2", "all"]
+    assert has_inline_feishu_mentions('<at user_id="ou_peer1">Peer 1</at> **bold**') is True
+
+    # Inline backtick code spans (single, double, triple backticks) are ignored.
+    assert extract_inline_feishu_mentions('Use `<at user_id="ou_peer1">Peer</at>` in text.') == []
+    assert extract_inline_feishu_mentions('Use ``<at user_id="ou_peer1">Peer</at>`` in text.') == []
+    assert extract_inline_feishu_mentions('Use ```<at user_id="ou_peer1">Peer</at>``` inline.') == []
+    assert has_inline_feishu_mentions('Example: `<at user_id="ou_self">Ray</at>`') is False
+
+    # Fenced code blocks (backticks and tildes, arbitrary fence lengths) are ignored.
+    fenced_md = (
+        "Here is an example:\n"
+        "```xml\n"
+        '<at user_id="ou_peer1">Peer</at>\n'
+        "```\n"
+        "~~~\n"
+        '<at user_id="ou_peer2">Peer2</at>\n'
+        "~~~\n"
+        "````\n"
+        '<at user_id="all">All</at>\n'
+        "````\n"
+    )
+    assert extract_inline_feishu_mentions(fenced_md) == []
+
+    # Invalid / placeholder IDs are ignored even outside code.
+    assert extract_inline_feishu_mentions('Output <at user_id="ou_...">Name</at> or <at user_id="cli_app1">Bot</at>.') == []
+    assert extract_inline_feishu_mentions('Template: <at user_id="USER_ID">Name</at>') == []
+
+    # Escaped backticks do NOT open a code span; escaped backslash before backtick DOES open one.
+    assert extract_inline_feishu_mentions(r'\`<at user_id="ou_peer1">Peer</at>\`') == ["ou_peer1"]
+    assert extract_inline_feishu_mentions(r'\\`<at user_id="ou_peer1">Peer</at>`') == []
+
+    # An unclosed backtick in an earlier paragraph must not swallow mentions in a later paragraph.
+    unclosed = "Loose ` backtick in para 1.\n\n<at user_id=\"ou_peer1\">Peer</at> please check."
+    assert extract_inline_feishu_mentions(unclosed) == ["ou_peer1"]
+
+    # Nested 4-space indented list items are prose, not code blocks.
+    nested_list = "- Task 1:\n    - Please <at user_id=\"ou_peer1\">Peer</at> verify **data**"
+    assert extract_inline_feishu_mentions(nested_list) == ["ou_peer1"]
+
+
+def test_feishu_adapter_inline_at_auto_downgrade_and_guards(tmp_path):
+    calls: list[tuple[str, dict, dict]] = []
+
+    class _FakeChannel:
+        async def send(self, to, payload, opts=None):
+            calls.append((to, dict(payload), dict(opts or {})))
+            return SimpleNamespace(success=True, message_id=f"om_auto_{len(calls)}", error=None, raw={"code": 0})
+
+        async def upload_media(self, source, *, kind, file_name=""):
+            return "img_auto_1"
+
+    adapter = FeishuAdapter(
+        {
+            "app_id": "cli_test",
+            "app_secret": "sec_test",
+            "bot_open_id": "ou_self_primary",
+            "self_open_ids": ["ou_self_alt"],
+        },
+        channel=_FakeChannel(),
+    )
+    try:
+        # 1. Normal group Markdown reply with inline <at user_id="ou_..."> auto-downgrades to text.
+        body = '<at user_id="ou_peer1">PeerBot</at> Please verify **checkpoint** and `metric`.'
+        mid = adapter.send(OutboundMessage(chat_id="oc_grp", text=body, reply_to="om_in_1"))
+        assert mid == "om_auto_1"
+        assert calls[-1][1] == {"text": body}
+        assert calls[-1][2] == {"reply_to": "om_in_1"}
+
+        # 2. Multi-chunk Markdown reply with inline <at> keeps ALL chunks as text and still delivers attachments.
+        calls.clear()
+        adapter.max_message_chars = 75
+        long_inline = '<at user_id="ou_peer1">PeerBot</at> ' + ("Review **item** carefully. " * 6).strip()
+        mid_long = adapter.send(
+            OutboundMessage(
+                chat_id="oc_grp",
+                text=long_inline,
+                reply_to="om_in_2",
+                attachments=[Attachment(kind="image", name="plot.png", mime="image/png", data=b"\x89PNG")],
+            )
+        )
+        assert mid_long is not None
+        text_calls = [c for c in calls if "text" in c[1]]
+        img_calls = [c for c in calls if "image" in c[1]]
+        assert len(text_calls) >= 2
+        assert all("card" not in c[1] for c in text_calls)
+        assert '<at user_id="ou_peer1">PeerBot</at>' in text_calls[0][1]["text"]
+        assert len(img_calls) == 1
+        adapter.max_message_chars = 3800
+
+        # 3. <at> tags inside code spans / fenced blocks (even self open_id!) stay interactive cards.
+        calls.clear()
+        code_doc = (
+            "Format reference:\n"
+            'Inline: `<at user_id="ou_self_primary">Ray</at>`\n'
+            "```text\n"
+            '<at user_id="ou_peer1">PeerBot</at>\n'
+            "```"
+        )
+        mid_code = adapter.send(OutboundMessage(chat_id="oc_grp", text=code_doc))
+        assert mid_code is not None
+        assert "card" in calls[-1][1] and "text" not in calls[-1][1]
+
+        # 4. Placeholder <at user_id="ou_..."> in prose stays interactive card.
+        mid_ph = adapter.send(
+            OutboundMessage(chat_id="oc_grp", text='**Note**: output <at user_id="ou_...">Name</at> to ping.')
+        )
+        assert mid_ph is not None
+        assert "card" in calls[-1][1] and "text" not in calls[-1][1]
+
+        # 5. Un-fenced inline self-mention is blocked fail-closed in BOTH Markdown and plain-text replies.
+        before = len(calls)
+        with pytest.raises(ValueError, match="self-mention"):
+            adapter.send(OutboundMessage(chat_id="oc_grp", text='**Hi** <at user_id="ou_self_primary">Ray</at>'))
+        with pytest.raises(ValueError, match="self-mention"):
+            adapter.send(OutboundMessage(chat_id="oc_grp", text='plain ping <at user_id="ou_self_alt">Ray</at>'))
+        # Mixed message (real peer <at> + self <at> inside backticks) is also blocked because
+        # Feishu msg_type="text" does not parse Markdown backticks and would fire a real self-mention.
+        with pytest.raises(ValueError, match="self-mention"):
+            adapter.send(
+                OutboundMessage(
+                    chat_id="oc_grp",
+                    text='<at user_id="ou_peer1">Peer</at> ref `<at user_id="ou_self_primary">Ray</at>`',
+                )
+            )
+        assert len(calls) == before
+
+        # 6. Progress messages never auto-downgrade to text.
+        mid_prog = adapter.send(
+            OutboundMessage(chat_id="oc_grp", text='Working on <at user_id="ou_peer1">Peer</at>...', progress=True)
+        )
+        assert mid_prog is not None
+        assert "card" in calls[-1][1] and "text" not in calls[-1][1]
+
+        # 7. Explicit card opt-out (msg_type="interactive" or as_text=False) stays interactive card.
+        mid_card_md = adapter.send(
+            OutboundMessage(
+                chat_id="oc_grp",
+                text='**Keep card** <at user_id="ou_peer1">Peer</at>',
+                metadata={"as_text": False},
+            )
+        )
+        assert mid_card_md is not None
+        assert "card" in calls[-1][1] and "text" not in calls[-1][1]
+
+        mid_card_plain = adapter.send(
+            OutboundMessage(
+                chat_id="oc_grp",
+                text='Plain keep card <at user_id="ou_peer1">Peer</at>',
+                metadata={"msg_type": "interactive"},
+            )
+        )
+        assert mid_card_plain is not None
+        assert "card" in calls[-1][1] and "text" not in calls[-1][1]
+
+        # 8. GatewayManager.notify_owner with inline <at> (without explicit as_text/mentions) auto-downgrades
+        #    and still pre-validates self-mentions fail-closed before sending chunk 0.
+        store = ChannelStore(tmp_path / "channels_inline.json")
+        store.allow_owner("feishu", "ou_owner")
+        store.record_owner_dm("feishu", "oc_dm", user_id="ou_owner")
+        gw = GatewayManager(SimpleNamespace(), store=store, adapters={"feishu": adapter})
+
+        calls.clear()
+        ok_res = gw.notify_owner(
+            '<at user_id="ou_peer1">Peer</at> **Summary** ready.',
+            platform="feishu",
+            chat_id="oc_grp",
+        )
+        assert ok_res["delivered"] is True
+        assert calls[-1][1] == {"text": '<at user_id="ou_peer1">Peer</at> **Summary** ready.'}
+
+        calls.clear()
+        adapter.max_message_chars = 60
+        bad_res = gw.notify_owner(
+            ("Intro paragraph with **markdown**. " * 4) + '<at user_id="ou_self_primary">Ray</at>',
+            platform="feishu",
+            chat_id="oc_grp",
+        )
+        assert bad_res["delivered"] is False
+        assert bad_res["error_code"] == "invalid_request"
+        assert "self-mention" in bad_res["error"]
+        assert calls == []
+    finally:
+        adapter.stop()

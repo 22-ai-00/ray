@@ -25,7 +25,7 @@ from typing import Any, Callable
 from freehand.assistant import home as assistant_home
 from freehand.assistant import i18n
 from freehand.assistant import providers as asst_providers
-from freehand.gateway.chunking import chunk_markdown
+from freehand.gateway.chunking import _update_fence, chunk_markdown
 from freehand.gateway.feishu_card import (
     CHANNEL_SECRET_FIELDS,
     DEFAULT_MAX_IMAGES,
@@ -219,6 +219,96 @@ def is_valid_feishu_mention_id(user_id: str | None) -> bool:
     if uid == "all":
         return True
     return bool(_FEISHU_MENTION_ID_RE.match(uid))
+
+
+def _strip_markdown_code(text: str) -> str:
+    """Remove CommonMark fenced code blocks and inline backtick code spans.
+
+    Used when auto-detecting inline `<at user_id="...">...</at>` tags so code
+    examples stay rendered inside rich Markdown cards rather than downgrading to
+    plain text or triggering unintended Feishu mentions.
+    """
+    if not text or ("`" not in text and "~" not in text):
+        return text
+
+    kept_lines: list[str] = []
+    fence: tuple[str, int, str] | None = None
+    for line in text.splitlines(keepends=True):
+        next_fence = _update_fence(line.rstrip("\r\n"), fence)
+        if fence is None and next_fence is None:
+            kept_lines.append(line)
+        else:
+            kept_lines.append("\n")
+        fence = next_fence
+    body = "".join(kept_lines)
+    if "`" not in body:
+        return body
+
+    out: list[str] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n and body[i + 1] in ("\\", "`"):
+            out.append(body[i : i + 2])
+            i += 2
+            continue
+        if ch == "`":
+            run = 1
+            while i + run < n and body[i + run] == "`":
+                run += 1
+            pos = i + run
+            close_at = -1
+            while pos < n:
+                if body[pos] == "\n":
+                    nxt = pos + 1
+                    while nxt < n and body[nxt] in (" ", "\t", "\r"):
+                        nxt += 1
+                    if nxt < n and body[nxt] == "\n":
+                        break
+                    pos += 1
+                    continue
+                if body[pos] == "`":
+                    c_run = 1
+                    while pos + c_run < n and body[pos + c_run] == "`":
+                        c_run += 1
+                    if c_run == run:
+                        close_at = pos
+                        break
+                    pos += c_run
+                    continue
+                pos += 1
+            if close_at != -1:
+                out.append(" ")
+                i = close_at + run
+                continue
+            out.append(body[i : i + run])
+            i += run
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def extract_inline_feishu_mentions(text: str) -> list[str]:
+    """Return unique valid Feishu mention IDs from un-fenced inline `<at user_id="...">` tags."""
+    raw = str(text or "")
+    if "<at" not in raw.lower():
+        return []
+    stripped = _strip_markdown_code(raw)
+    ids: list[str] = []
+    seen: set[str] = set()
+    for match_uid in _FEISHU_AT_TAG_RE.findall(stripped):
+        uid = match_uid.strip()
+        if is_valid_feishu_mention_id(uid) and uid not in seen:
+            seen.add(uid)
+            ids.append(uid)
+    return ids
+
+
+def has_inline_feishu_mentions(text: str) -> bool:
+    """True when `text` contains at least one valid inline `<at user_id="...">` tag outside code."""
+    return bool(extract_inline_feishu_mentions(text))
 
 
 def sanitize_feishu_at_name(name: str | None) -> str:
@@ -2275,13 +2365,22 @@ class FeishuAdapter(PlatformAdapter):
         meta = message.metadata if isinstance(message.metadata, dict) else {}
         msg_type_override = str(meta.get("msg_type") or "").strip().lower()
         as_text = bool(meta.get("as_text")) or msg_type_override == "text"
+        explicit_card = (
+            msg_type_override == "interactive"
+            or ("as_text" in meta and meta.get("as_text") is False)
+        )
         raw_mentions = meta.get("mentions")
         has_mentions = bool(_normalize_mention_specs(raw_mentions))
-        force_text = bool(as_text or has_mentions)
         allow_self = bool(meta.get("allow_self_mention"))
         raw_in_thread = meta.get("reply_in_thread")
         reply_in_thread: bool | None = bool(raw_in_thread) if raw_in_thread is not None else None
         effective_text = message.text or ""
+        has_inline_mentions = (
+            not message.progress
+            and not explicit_card
+            and has_inline_feishu_mentions(effective_text)
+        )
+        force_text = bool(as_text or has_mentions or has_inline_mentions)
         if force_text and (effective_text or has_mentions):
             effective_text, _ = build_feishu_mention_text(
                 effective_text,
@@ -2440,6 +2539,11 @@ class FeishuAdapter(PlatformAdapter):
 
     def send(self, message: OutboundMessage) -> str | None:
         effective_text, force_text, reply_in_thread = self._prepare_outbound_text(message)
+        meta = message.metadata if isinstance(message.metadata, dict) else {}
+        force_card = (
+            not force_text
+            and str(meta.get("msg_type") or "").strip().lower() == "interactive"
+        )
         upload_cache: dict[bytes, str | None] = {}
         delivered_image_keys: set[str] = set()
 
@@ -2459,7 +2563,7 @@ class FeishuAdapter(PlatformAdapter):
         last_id: str | None = None
         if effective_text:
             for idx, chunk in enumerate(chunk_markdown(effective_text, self.max_message_chars)):
-                prefer_card = False if force_text else bool(message.progress or has_markdown_formatting(chunk))
+                prefer_card = False if force_text else bool(force_card or message.progress or has_markdown_formatting(chunk))
                 chunk_reply_to = (
                     message.reply_to
                     if (message.reply_to and (idx == 0 or reply_in_thread is True))
@@ -3381,11 +3485,13 @@ __all__ = [
     "build_streaming_card_spec",
     "clean_card_summary",
     "collect_local_image_paths",
+    "extract_inline_feishu_mentions",
     "extract_post_content",
     "format_cot_card_title",
     "format_elapsed",
     "format_live_status_markdown",
     "format_turn_footer",
+    "has_inline_feishu_mentions",
     "has_markdown_formatting",
     "normalize_secret_kind",
     "parse_feishu_event",
