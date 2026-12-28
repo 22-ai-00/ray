@@ -707,3 +707,124 @@ def test_manager_peer_bot_auth_quiet_coalescing_triage_and_card_actions(tmp_path
         "action": {"value": {"ray_action": "secret_submit", "nonce": "n1"}, "form_value": {"secret_value": "x"}},
     })
     assert sec_card["toast"]["type"] == "error" and "n1" in card_adapter._secret_nonces
+
+
+def test_bidirectional_peer_bot_mention_inbound_and_inline_outbound_auto_text(tmp_path, monkeypatch):
+    """End-to-end bidirectional @ test: allowlisted peer bot wakes Ray -> normal reply with inline <at> sends text."""
+    import threading
+    from freehand.assistant import home as assistant_home
+    from repl_driver import wait_until
+
+    monkeypatch.setattr(assistant_home, "get_display_mode", lambda *_a, **_kw: "cot")
+
+    sent_payloads: list[tuple[str, dict, dict]] = []
+
+    class _FakeChannel:
+        async def send(self, to, payload, opts=None):
+            sent_payloads.append((to, dict(payload), dict(opts or {})))
+            return SimpleNamespace(
+                success=True,
+                message_id=f"om_bi_{len(sent_payloads)}",
+                error=None,
+                raw={"code": 0},
+            )
+
+    class _TurnController:
+        def __init__(self, sdir) -> None:
+            self.dir = sdir
+            self.dir.mkdir(parents=True, exist_ok=True)
+            self.lock = threading.RLock()
+            self.listeners: list = []
+            self.busy = False
+            self.retry = None
+            self.agent = SimpleNamespace(cfg={"provider": "openai-chat", "model": "mock"})
+            self.received_prompts: list[str] = []
+            self.next_reply = ""
+
+        def send(self, text, images=None, mode="steer", *, source="", origin=None):
+            with self.lock:
+                self.received_prompts.append(text)
+                reply = self.next_reply
+                listeners = list(self.listeners)
+
+            def _emit() -> None:
+                for cb in listeners:
+                    cb({"type": "text", "delta": reply, "origin": origin})
+                    cb({"type": "turn_end", "status": "replied", "origin": origin})
+                    cb({"type": "idle"})
+
+            threading.Timer(0.02, _emit).start()
+            return "started"
+
+    class _FakeHub:
+        def __init__(self, ctrl) -> None:
+            self.controllers = {ctrl.dir.name: ctrl}
+            self._ctrl = ctrl
+
+        def ensure_assistant_session(self):
+            return self._ctrl
+
+        def controller(self, _sid: str):
+            return self._ctrl
+
+        def expand(self, _ctrl, text: str) -> str:
+            return text
+
+    store = ChannelStore(tmp_path / "channels_bi.json")
+    store.allow_owner("feishu", "ou_owner")
+    store.set_adapter_config("feishu", {"bot_open_id": "ou_self", "peer_bot_open_ids": ["ou_peer"]})
+    store.bind_chat("feishu", "oc_collab", "canonical")
+
+    adapter = FeishuAdapter(
+        {
+            "app_id": "cli_test",
+            "app_secret": "sec_test",
+            "bot_open_id": "ou_self",
+            "peer_bot_open_ids": ["ou_peer"],
+        },
+        channel=_FakeChannel(),
+    )
+    ctrl = _TurnController(tmp_path / "sess_bi")
+    gw = GatewayManager(_FakeHub(ctrl), store=store, adapters={"feishu": adapter}, debounce_s=0.0)
+    adapter._on_message = gw.handle_inbound
+
+    def _peer_sdk_msg(message_id: str, text: str):
+        return SimpleNamespace(
+            sender=SimpleNamespace(open_id="ou_peer", sender_type="app", is_bot=True, display_name="NuanShu"),
+            sender_type="app",
+            conversation=SimpleNamespace(chat_id="oc_collab", chat_type="group"),
+            chat_id="oc_collab",
+            sender_id="ou_peer",
+            message_id=message_id,
+            chat_type="group",
+            mentions=[SimpleNamespace(open_id="ou_self", is_bot=True)],
+            mentioned_bot=True,
+            body_text=text,
+            content_text=text,
+            raw={"chat_id": "oc_collab"},
+            resources=[],
+            create_time=time.time() * 1000,
+            sender_name="NuanShu",
+        )
+
+    try:
+        # Turn 1: Peer bot @Ray -> Ray replies with Markdown + inline <at user_id="ou_peer"> -> auto-text!
+        ctrl.next_reply = '<at user_id="ou_peer">NuanShu</at> **Review complete**: `all checks passed`.'
+        asyncio.run(adapter._on_sdk_message(_peer_sdk_msg("om_peer_in_1", "@_user_1 Please review rev 42")))
+        wait_until(lambda: len(sent_payloads) >= 1, timeout=3.0)
+        assert len(ctrl.received_prompts) == 1
+        assert "[Peer bot @mention | NuanShu]" in ctrl.received_prompts[0]
+        assert sent_payloads[0][0] == "oc_collab"
+        assert sent_payloads[0][1] == {"text": ctrl.next_reply}
+        assert sent_payloads[0][2] == {"reply_to": "om_peer_in_1"}
+
+        # Turn 2: Peer bot @Ray -> Ray explains <at user_id="ou_self"> inside backticks -> stays rich Card!
+        sent_payloads.clear()
+        ctrl.next_reply = 'Use **standard text** like `<at user_id="ou_self">Ray</at>` to ping.'
+        asyncio.run(adapter._on_sdk_message(_peer_sdk_msg("om_peer_in_2", "@_user_1 Show syntax")))
+        wait_until(lambda: len(sent_payloads) >= 1, timeout=3.0)
+        assert "card" in sent_payloads[0][1] and "text" not in sent_payloads[0][1]
+        assert sent_payloads[0][2] == {"reply_to": "om_peer_in_2"}
+    finally:
+        gw.stop()
+        adapter.stop()
