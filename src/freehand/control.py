@@ -965,6 +965,9 @@ class Controller:
     def _failover_plan(self) -> tuple[str, list[str], float, bool] | None:
         if os.environ.get("FREEHAND_API_BASE"):
             return None
+        # Workers pinned to an explicit --profile must stay on that profile even if it appears in fallbacks.
+        if session.info(self.dir).get("worker_profile"):
+            return None
         try:
             fb_cfg = self._provider_store().get_fallback_config()
         except Exception:  # noqa: BLE001

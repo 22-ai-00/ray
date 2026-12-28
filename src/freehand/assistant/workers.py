@@ -11,7 +11,9 @@ import datetime as _dt
 import math
 import os
 import queue
+import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 import uuid
@@ -20,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from freehand import export, session
 from freehand.assistant import home as assistant_home
+from freehand.assistant import providers as assistant_providers
 from freehand.runtime import providers
 
 if TYPE_CHECKING:
@@ -73,6 +76,10 @@ CREATE TABLE IF NOT EXISTS workers (
     handback TEXT NOT NULL DEFAULT 'always',
     model TEXT,
     provider TEXT,
+    profile TEXT,
+    worktree_path TEXT NOT NULL DEFAULT '',
+    worktree_branch TEXT NOT NULL DEFAULT '',
+    source_repo TEXT NOT NULL DEFAULT '',
     max_turns INTEGER,
     max_cost_usd REAL,
     result_summary TEXT NOT NULL DEFAULT '',
@@ -95,6 +102,45 @@ class WorkerError(ValueError):
 
 class WorkerNotFoundError(WorkerError):
     """Raised when no worker matches the requested ID or prefix."""
+
+
+_GIT_STRIP_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
+_PROTECTED_WORKTREE_BRANCHES = frozenset({"main", "master"})
+
+
+def _git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_STRIP_ENV}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _run_git(cwd: Path | str, *args: str, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false", "-C", str(cwd), *args],
+            env=_git_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise WorkerError("git is not installed or not on PATH; cannot create worker worktree.") from None
+    except subprocess.TimeoutExpired:
+        cmd_name = args[0] if args else ""
+        raise WorkerError(f"git {cmd_name} timed out while preparing worker worktree.") from None
+
+
+def _rollback_worktree(repo_root: Path, wt_path: Path, branch: str) -> None:
+    with contextlib.suppress(Exception):
+        _run_git(repo_root, "worktree", "remove", "--force", str(wt_path))
+    with contextlib.suppress(Exception):
+        if wt_path.exists():
+            shutil.rmtree(wt_path, ignore_errors=True)
+    with contextlib.suppress(Exception):
+        _run_git(repo_root, "worktree", "prune")
+    with contextlib.suppress(Exception):
+        _run_git(repo_root, "branch", "-D", branch)
 
 
 def _parse_int_min(raw: Any, default: int, *, minimum: int = 1) -> int:
@@ -207,6 +253,10 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     keys = row.keys()
     raw_hb = row["handback"] if "handback" in keys else None
     handback = str(raw_hb or DEFAULT_HANDBACK_MODE)
+    profile = row["profile"] if "profile" in keys else None
+    worktree_path = str((row["worktree_path"] if "worktree_path" in keys else "") or "")
+    worktree_branch = str((row["worktree_branch"] if "worktree_branch" in keys else "") or "")
+    source_repo = str((row["source_repo"] if "source_repo" in keys else "") or "")
     return {
         "id": row["id"],
         "title": row["title"],
@@ -222,6 +272,10 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "handback": handback,
         "model": row["model"],
         "provider": row["provider"],
+        "profile": profile,
+        "worktree_path": worktree_path,
+        "worktree_branch": worktree_branch,
+        "source_repo": source_repo,
         "max_turns": row["max_turns"],
         "max_cost_usd": row["max_cost_usd"],
         "result_summary": row["result_summary"],
@@ -399,6 +453,10 @@ def _compact_row(row: dict[str, Any]) -> dict[str, Any]:
         "origin_platform": row["origin_platform"],
         "origin_chat_id": row["origin_chat_id"],
         "handback": row.get("handback", DEFAULT_HANDBACK_MODE),
+        "profile": row.get("profile"),
+        "worktree_path": row.get("worktree_path", ""),
+        "worktree_branch": row.get("worktree_branch", ""),
+        "source_repo": row.get("source_repo", ""),
         "result_summary": _clip_summary(row["result_summary"], 240),
         "error": _clip_summary(row["error"], 240),
         "created_at": row["created_at"],
@@ -565,9 +623,18 @@ class WorkerManager:
         if self._initialized_path != path:
             conn.executescript(_SCHEMA_SQL)
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(workers)").fetchall()}
-            if "handback" not in cols:
+            migrations = (
+                ("handback", "ALTER TABLE workers ADD COLUMN handback TEXT NOT NULL DEFAULT 'always'"),
+                ("profile", "ALTER TABLE workers ADD COLUMN profile TEXT"),
+                ("worktree_path", "ALTER TABLE workers ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''"),
+                ("worktree_branch", "ALTER TABLE workers ADD COLUMN worktree_branch TEXT NOT NULL DEFAULT ''"),
+                ("source_repo", "ALTER TABLE workers ADD COLUMN source_repo TEXT NOT NULL DEFAULT ''"),
+            )
+            missing = [sql for col, sql in migrations if col not in cols]
+            if missing:
                 with conn:
-                    conn.execute("ALTER TABLE workers ADD COLUMN handback TEXT NOT NULL DEFAULT 'always'")
+                    for sql in missing:
+                        conn.execute(sql)
             self._initialized_path = path
         return conn
 
@@ -690,6 +757,9 @@ class WorkerManager:
         handback: str = DEFAULT_HANDBACK_MODE,
         model: str | None = None,
         provider: str | None = None,
+        profile: str | None = None,
+        worktree: bool = False,
+        branch: str | None = None,
         max_turns: int | None = None,
         max_cost_usd: float | None = None,
         on_finalize: Callable[[dict[str, Any]], None] | None = None,
@@ -707,11 +777,34 @@ class WorkerManager:
 
         clean_handback = normalize_handback_mode(handback)
 
+        raw_branch = ""
+        if branch is not None:
+            if isinstance(branch, bool) or not isinstance(branch, str):
+                raise WorkerError("Invalid branch name.")
+            raw_branch = branch.strip()
+        use_worktree = bool(worktree)
+        if raw_branch and not use_worktree:
+            raise WorkerError("--branch requires --worktree.")
+
         clean_provider: str | None = None
         if provider is not None and str(provider).strip():
             clean_provider = str(provider).strip()
             if clean_provider not in providers.PROVIDERS:
                 raise WorkerError(f"Unknown provider {clean_provider!r}.")
+
+        clean_profile: str | None = None
+        if profile is not None:
+            if isinstance(profile, bool) or not isinstance(profile, str):
+                raise WorkerError("Invalid profile name.")
+            raw_profile = profile.strip()
+            if raw_profile:
+                try:
+                    clean_profile = assistant_providers.validate_profile_exists(
+                        raw_profile,
+                        home_root=self.db_path.parent,
+                    )
+                except assistant_providers.ProviderError as exc:
+                    raise WorkerError(str(exc)) from None
 
         clean_model = str(model).strip() if (model is not None and str(model).strip()) else None
 
@@ -735,38 +828,99 @@ class WorkerManager:
 
         wid = f"w-{uuid.uuid4().hex[:8]}"
         clean_title = " ".join(str(title or "").split())[:120] or _default_title(clean_prompt)
-        now = time.time()
 
-        with self._lock, contextlib.closing(self._connect()) as conn:
-            with conn:
-                conn.execute(
-                    """
-                    INSERT INTO workers (
-                        id, title, prompt, pending_input, cwd, session_id, status,
-                        origin_platform, origin_chat_id, origin_reply_to, origin_session_id,
-                        handback, model, provider, max_turns, max_cost_usd,
-                        created_at, report_attempts, run_generation
-                    ) VALUES (?, ?, ?, '', ?, '', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)
-                    """,
-                    (
-                        wid,
-                        clean_title,
-                        clean_prompt,
-                        resolved_cwd,
-                        str(origin_platform or ""),
-                        str(origin_chat_id or ""),
-                        str(origin_reply_to or ""),
-                        str(origin_session_id or ""),
-                        clean_handback,
-                        clean_model,
-                        clean_provider,
-                        clean_max_turns,
-                        clean_max_cost,
-                        now,
-                    ),
+        effective_cwd = resolved_cwd
+        worktree_path = ""
+        worktree_branch = ""
+        source_repo = ""
+        created_wt: tuple[Path, Path, str] | None = None
+
+        if use_worktree:
+            top = _run_git(resolved_cwd, "rev-parse", "--show-toplevel")
+            if top.returncode != 0 or not top.stdout.strip():
+                detail = (top.stderr or top.stdout).strip()
+                raise WorkerError(
+                    f"--worktree requires a git repository working directory ({resolved_cwd}): "
+                    f"{detail or 'not a git repository'}"
                 )
-            if on_finalize is not None:
-                self._finalize_hooks[wid] = on_finalize
+            repo_root = Path(top.stdout.strip()).resolve()
+            try:
+                rel_subdir = Path(resolved_cwd).relative_to(repo_root)
+            except ValueError:
+                rel_subdir = Path(".")
+
+            clean_branch = raw_branch if raw_branch else f"ray/worker-{wid}"
+            if clean_branch.lower() in _PROTECTED_WORKTREE_BRANCHES:
+                raise WorkerError(f"Refusing to create worker worktree on protected branch {clean_branch!r}.")
+            chk_fmt = _run_git(repo_root, "check-ref-format", "--branch", clean_branch)
+            if chk_fmt.returncode != 0:
+                raise WorkerError(f"Invalid git branch name {clean_branch!r}.")
+            checked_branch = chk_fmt.stdout.strip()
+            if checked_branch and checked_branch.lower() in _PROTECTED_WORKTREE_BRANCHES:
+                raise WorkerError(f"Refusing to create worker worktree on protected branch {checked_branch!r}.")
+            exists = _run_git(repo_root, "show-ref", "--verify", "--quiet", f"refs/heads/{clean_branch}")
+            if exists.returncode == 0:
+                raise WorkerError(f"Git branch {clean_branch!r} already exists in {repo_root}.")
+
+            worktrees_dir = self.db_path.parent / "worktrees"
+            worktrees_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            wt_path = (worktrees_dir / wid).resolve()
+            add_wt = _run_git(repo_root, "worktree", "add", "-b", clean_branch, str(wt_path), "HEAD")
+            if add_wt.returncode != 0:
+                detail = (add_wt.stderr or add_wt.stdout).strip()[:400]
+                raise WorkerError(f"Failed to create git worktree at {wt_path}: {detail}")
+
+            created_wt = (repo_root, wt_path, clean_branch)
+            worktree_path = str(wt_path)
+            worktree_branch = clean_branch
+            source_repo = str(repo_root)
+            if rel_subdir != Path(".") and (wt_path / rel_subdir).is_dir():
+                effective_cwd = str((wt_path / rel_subdir).resolve())
+            else:
+                effective_cwd = str(wt_path)
+
+        now = time.time()
+        try:
+            with self._lock, contextlib.closing(self._connect()) as conn:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO workers (
+                            id, title, prompt, pending_input, cwd, session_id, status,
+                            origin_platform, origin_chat_id, origin_reply_to, origin_session_id,
+                            handback, model, provider, profile,
+                            worktree_path, worktree_branch, source_repo,
+                            max_turns, max_cost_usd,
+                            created_at, report_attempts, run_generation
+                        ) VALUES (?, ?, ?, '', ?, '', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)
+                        """,
+                        (
+                            wid,
+                            clean_title,
+                            clean_prompt,
+                            effective_cwd,
+                            str(origin_platform or ""),
+                            str(origin_chat_id or ""),
+                            str(origin_reply_to or ""),
+                            str(origin_session_id or ""),
+                            clean_handback,
+                            clean_model,
+                            clean_provider,
+                            clean_profile,
+                            worktree_path,
+                            worktree_branch,
+                            source_repo,
+                            clean_max_turns,
+                            clean_max_cost,
+                            now,
+                        ),
+                    )
+                if on_finalize is not None:
+                    self._finalize_hooks[wid] = on_finalize
+        except Exception:
+            if created_wt is not None:
+                _rollback_worktree(*created_wt)
+            raise
         self._drain_queue()
         return self.get_worker(wid)
 
@@ -818,19 +972,42 @@ class WorkerManager:
         if sid and (session.sessions_dir() / sid / "session.json").is_file():
             return sid
         overrides: dict[str, Any] = {}
-        if rec.get("model"):
-            overrides["model"] = rec["model"]
+        if rec.get("profile"):
+            bridge_url, bridge_token = "", ""
+            if self.hub is not None:
+                bridge_fn = getattr(self.hub, "_bridge_info", None)
+                if callable(bridge_fn):
+                    bridge_url, bridge_token = bridge_fn()
+            overrides.update(
+                assistant_providers.resolve_profile_overrides(
+                    str(rec["profile"]),
+                    home_root=self.db_path.parent,
+                    model=(str(rec["model"]).strip() if rec.get("model") else None),
+                    bridge_url=bridge_url,
+                    bridge_token=bridge_token,
+                )
+            )
         if rec.get("provider"):
             overrides["provider"] = rec["provider"]
+        if rec.get("model") and not overrides.get("model"):
+            overrides["model"] = rec["model"]
         if rec.get("max_turns") is not None:
             overrides["max_turns"] = int(rec["max_turns"])
         if rec.get("max_cost_usd") is not None:
             overrides["max_cost_usd"] = float(rec["max_cost_usd"])
+        worktree_meta: dict[str, Any] | None = None
+        if rec.get("worktree_path") and rec.get("source_repo"):
+            worktree_meta = {
+                "project": rec["source_repo"],
+                "branch": rec.get("worktree_branch") or "",
+                "base": "HEAD",
+            }
         d = session.create(
             Path(rec["cwd"]),
             interactive=True,
             overrides=overrides or None,
             project=True,
+            worktree=worktree_meta,
             web=True,
         )
         meta_path = d / "session.json"
@@ -838,6 +1015,8 @@ class WorkerManager:
         meta["title"] = f"[Worker {rec['id']}] {rec['title']}"
         meta["assistant_worker"] = True
         meta["worker_id"] = rec["id"]
+        if rec.get("profile"):
+            meta["worker_profile"] = rec["profile"]
         session._atomic_write_json(meta_path, meta)
         sid = d.name
         with self._lock, contextlib.closing(self._connect()) as conn:
@@ -1418,6 +1597,13 @@ class WorkerManager:
                 f"- Worker `{rec['id']}` · **{rec['title']}** · status=`{rec['status']}`",
                 f"  cwd: `{rec['cwd']}`",
             ]
+            if rec.get("profile"):
+                lines.append(f"  profile: `{rec['profile']}`")
+            if rec.get("worktree_path"):
+                wt_line = f"  worktree: `{rec['worktree_path']}`"
+                if rec.get("worktree_branch"):
+                    wt_line += f" (branch `{rec['worktree_branch']}`)"
+                lines.append(wt_line)
             if rec.get("session_id"):
                 lines.append(f"  session_id: `{rec['session_id']}`")
             if rec.get("result_summary"):

@@ -1364,6 +1364,67 @@ def readonly_summary(path: Path | None = None, *, home_root: Path | None = None)
     }
 
 
+def _load_profile_entry(
+    name: str,
+    *,
+    home_root: Path | None = None,
+) -> tuple[str, dict[str, Any]]:
+    if not isinstance(name, str):
+        raise ProviderError(f"Invalid provider profile {name!r}; expected a profile name string.")
+    raw_name = name.strip()
+    if not raw_name:
+        raise ProviderError("Provider profile name must not be empty.")
+    target = _resolve_path(home_root=home_root)
+    profiles: dict[str, Any] = {}
+    if target.is_file():
+        try:
+            parsed = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            parsed = {}
+        if isinstance(parsed, dict) and isinstance(parsed.get("profiles"), dict):
+            profiles = parsed["profiles"]
+    matched = raw_name if isinstance(profiles.get(raw_name), dict) else ""
+    if not matched:
+        lower = raw_name.lower()
+        if isinstance(profiles.get(lower), dict):
+            matched = lower
+    if not matched:
+        available = sorted(str(k) for k, v in profiles.items() if isinstance(v, dict))
+        avail_text = ", ".join(available) if available else "(none configured)"
+        raise ProviderNotFoundError(
+            f"Unknown provider profile {raw_name!r}. Available profiles: {avail_text}."
+        )
+    return matched, profiles[matched]
+
+
+def validate_profile_exists(name: str, *, home_root: Path | None = None) -> str:
+    """Read-only check that *name* exists in providers.json without starting any bridge."""
+    clean_name, _prof = _load_profile_entry(name, home_root=home_root)
+    return clean_name
+
+
+def resolve_profile_overrides(
+    name: str,
+    *,
+    home_root: Path | None = None,
+    model: str | None = None,
+    bridge_url: str = "",
+    bridge_token: str = "",
+    start_bridge: bool = True,
+) -> dict[str, Any]:
+    """Resolve a named profile from providers.json into FreeHand session config overrides."""
+    clean_name, prof = _load_profile_entry(name, home_root=home_root)
+    eff_model = (str(model).strip() or None) if model is not None else None
+    return profile_to_overrides(
+        clean_name,
+        prof,
+        model=eff_model,
+        bridge_url=bridge_url,
+        bridge_token=bridge_token,
+        start_bridge=start_bridge,
+    )
+
+
 def active_profile_overrides(
     home_root: Path | None = None,
     *,

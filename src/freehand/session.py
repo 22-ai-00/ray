@@ -628,8 +628,10 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     from freehand.assistant import providers as asst_providers
 
     settings = load_settings()
-    prof_ov = asst_providers.active_profile_overrides()
-    env_ov = env_overrides()
+    # Explicit named profiles replace the active profile and ambient env overrides rather than merging onto them.
+    explicit_profile = isinstance(overrides, dict) and bool(overrides.get("profile_name"))
+    prof_ov = {} if explicit_profile else asst_providers.active_profile_overrides()
+    env_ov = {} if explicit_profile else env_overrides()
     merged_overrides = dict(prof_ov)
     if (
         env_ov.get("api_base")
@@ -658,7 +660,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
                               "api_key_env": None, "retry_budget_s": RETRY_BUDGET_S}
     if prov.api_base:
         config["api_base"] = prov.api_base
-    same = bool(route) or (settings.get("provider") or providers.RESPONSES) == name
+    same = (not explicit_profile) and (bool(route) or (settings.get("provider") or providers.RESPONSES) == name)
     config.update({k: v for k, v in settings.items() if k in USER_SETTINGS and (same or k not in PROVIDER_SETTINGS)})
     config.update(route or {})
     if interactive:

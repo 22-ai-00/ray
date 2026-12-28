@@ -16,6 +16,7 @@ from fake_providers import FakeChat
 from freehand import cli, server, session
 from freehand.assistant import AssistantHome
 from freehand.assistant import home as assistant_home
+from freehand.assistant import providers as assistant_providers
 from freehand.assistant import workers as workers_mod
 from freehand.gateway.adapters.local import LocalAdapter
 from freehand.gateway.manager import GatewayManager
@@ -869,13 +870,17 @@ def test_worker_handback_reconcile_and_legacy_db_migration(tmp_path):
     conn.commit()
     conn.close()
 
-    # Strictly read-only helpers must work on the unmigrated DB and default handback to 'always'.
+    # Strictly read-only helpers must work on the unmigrated DB and default new columns safely.
     ro_rec = workers_mod.readonly_get("w-leg11111", db_path)
     assert ro_rec is not None and ro_rec["handback"] == "always"
+    assert ro_rec["profile"] is None and ro_rec["worktree_path"] == ""
+    assert ro_rec["worktree_branch"] == "" and ro_rec["source_repo"] == ""
     ro_list = workers_mod.readonly_list(db_path)
     assert ro_list["workers"][0]["handback"] == "always"
+    assert ro_list["workers"][0]["worktree_path"] == ""
     ro_sum = workers_mod.readonly_summary(db_path)
     assert ro_sum["recent"][0]["handback"] == "always"
+    assert ro_sum["recent"][0]["worktree_branch"] == ""
 
     # Prepare sessions for cold-start reconciliation across handback modes.
     ok_dir = session.create(tmp_path, interactive=True, web=True)
@@ -911,7 +916,12 @@ def test_worker_handback_reconcile_and_legacy_db_migration(tmp_path):
 
     # First open via WorkerManager migrates the schema cleanly.
     wm_init = workers_mod.WorkerManager(None, db_path=db_path)
-    assert wm_init.get_worker("w-leg11111")["handback"] == "always"
+    migrated_rec = wm_init.get_worker("w-leg11111")
+    assert migrated_rec["handback"] == "always"
+    assert migrated_rec["profile"] is None and migrated_rec["worktree_path"] == ""
+    with sqlite3.connect(str(db_path)) as chk_conn:
+        cols = {str(r[1]) for r in chk_conn.execute("PRAGMA table_info(workers)").fetchall()}
+    assert {"handback", "profile", "worktree_path", "worktree_branch", "source_repo"}.issubset(cols)
 
     conn = sqlite3.connect(str(db_path))
     conn.executemany(
@@ -954,6 +964,423 @@ def test_worker_handback_reconcile_and_legacy_db_migration(tmp_path):
         assert "w-nfl33333" not in combined
         assert hub.workers.get_worker("w-qok11111")["reported_at"] is None
         assert hub.workers.get_worker("w-nfl33333")["reported_at"] is None
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
+def _init_git_repo(repo_dir: Path) -> Path:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_dir), check=True)
+    (repo_dir / "README.md").write_text("initial\n", encoding="utf-8")
+    (repo_dir / "sub").mkdir()
+    (repo_dir / "sub" / "hello.txt").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "initial commit"], cwd=str(repo_dir), check=True)
+    return repo_dir
+
+
+def test_resolve_profile_overrides_and_validate_profile_exists(tmp_path, monkeypatch):
+    home_root = tmp_path / "home"
+    home_root.mkdir()
+
+    # No providers.json yet -> clear error mentioning (none configured).
+    with pytest.raises(assistant_providers.ProviderError, match=r"\(none configured\)"):
+        assistant_providers.validate_profile_exists("missing", home_root=home_root)
+    with pytest.raises(assistant_providers.ProviderError, match=r"\(none configured\)"):
+        assistant_providers.resolve_profile_overrides("missing", home_root=home_root)
+
+    store = assistant_providers.ProviderStore(home_root=home_root)
+    dummy_key = "dummy-worker-key-987654"
+    store.add_profile(
+        "deepseek-alt",
+        protocol="openai-chat",
+        api_base="https://alt.example.test/v1",
+        model="deepseek-chat",
+        effort="high",
+        api_key=dummy_key,
+    )
+    store.add_profile("codex-sub", preset="codex-sub", effort="medium")
+
+    with pytest.raises(assistant_providers.ProviderError) as exc_info:
+        assistant_providers.resolve_profile_overrides("nope", home_root=home_root)
+    assert "codex-sub" in str(exc_info.value)
+    assert "deepseek-alt" in str(exc_info.value)
+
+    assert assistant_providers.validate_profile_exists("  DEEPSEEK-ALT ", home_root=home_root) == "deepseek-alt"
+
+    ov = assistant_providers.resolve_profile_overrides("deepseek-alt", home_root=home_root)
+    assert ov["provider"] == "openai-chat"
+    assert ov["api_base"] == "https://alt.example.test/v1"
+    assert ov["model"] == "deepseek-chat"
+    assert ov["reasoning_effort"] == "high"
+    assert ov["api_key_env"] == "FREEHAND_PROFILE_KEY_DEEPSEEK_ALT"
+    assert dummy_key not in json.dumps(ov)
+
+    ov_override = assistant_providers.resolve_profile_overrides(
+        "deepseek-alt",
+        home_root=home_root,
+        model="deepseek-reasoner",
+    )
+    assert ov_override["model"] == "deepseek-reasoner"
+
+    # validate_profile_exists must NOT start or resolve any subscription bridge.
+    from freehand.assistant import sub_bridge
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("bridge should not be started during validation")
+
+    monkeypatch.setattr(sub_bridge, "resolve_bridge_endpoint", _boom)
+    assert assistant_providers.validate_profile_exists("codex-sub", home_root=home_root) == "codex-sub"
+
+    # Explicit bridge credentials work with start_bridge=False and normalize model overrides.
+    monkeypatch.undo()
+    bridge_ov = assistant_providers.resolve_profile_overrides(
+        "codex-sub",
+        home_root=home_root,
+        model="gpt-5.4",
+        bridge_url="http://127.0.0.1:19999/api/bridge/v1",
+        bridge_token="dummy-bridge-token-123",
+        start_bridge=False,
+    )
+    assert bridge_ov["provider"] == "openai-chat"
+    assert bridge_ov["profile_auth"] == "subscription_bridge"
+    assert bridge_ov["api_base"] == "http://127.0.0.1:19999/api/bridge/v1"
+    assert bridge_ov["model"] == "codex-sub/gpt-5.4"
+    assert bridge_ov["reasoning_effort"] == "medium"
+    assert bridge_ov["request_extra"] == {"freehand_bridge": {"profile": "codex-sub", "effort": "medium"}}
+
+
+def test_worker_spawn_profile_routing_override_and_secret_safety(tmp_path, capsys):
+    srv_primary = FakeChat([{"content": "FROM_PRIMARY"}] * 6)
+    srv_secondary = FakeChat([{"content": "FROM_SECONDARY"}] * 6)
+    httpd, hub, _local, base = _start_hub_with_local(tmp_path, max_workers=2)
+    hub.workers.handback_coalesce_s = 0.05
+    try:
+        dummy_primary_key = "dummy-primary-key-111111"
+        dummy_secondary_key = "dummy-worker-key-987654"
+        hub.providers.add_profile(
+            "primary",
+            protocol="openai-chat",
+            api_base=srv_primary.url,
+            model="primary-model",
+            effort="high",
+            api_key=dummy_primary_key,
+            activate=True,
+        )
+        hub.providers.add_profile(
+            "secondary",
+            protocol="openai-chat",
+            api_base=srv_secondary.url,
+            model="secondary-model",
+            effort="low",
+            api_key=dummy_secondary_key,
+        )
+        # Even when secondary is in fallbacks, an explicit --profile secondary worker must stay pinned to secondary.
+        hub.providers.set_fallbacks(["secondary"])
+
+        st, spawned = _hub_req(base, hub.token, "/api/assistant/workers", {
+            "prompt": "RUN_ON_SECONDARY",
+            "title": "Profile worker",
+            "cwd": str(tmp_path),
+            "profile": "secondary",
+            "handback": "never",
+        })
+        assert st == 200
+        wid = spawned["id"]
+        assert spawned["worker"]["profile"] == "secondary"
+        assert dummy_secondary_key not in json.dumps(spawned)
+
+        wait_until(lambda: hub.workers.get_worker(wid)["status"] == "completed", timeout=10.0)
+        rec = hub.workers.get_worker(wid)
+        assert "FROM_SECONDARY" in rec["result_summary"]
+        assert len(srv_primary.requests) == 0
+        assert len(srv_secondary.requests) == 1
+        assert srv_secondary.requests[0]["model"] == "secondary-model"
+        assert srv_secondary.headers[0]["authorization"] == f"Bearer {dummy_secondary_key}"
+
+        cfg = json.loads((session.sessions_dir() / rec["session_id"] / "config.json").read_text(encoding="utf-8"))
+        assert cfg["provider"] == "openai-chat"
+        assert cfg["api_base"] == srv_secondary.url
+        assert cfg["model"] == "secondary-model"
+        assert cfg["reasoning_effort"] == "low"
+        assert cfg["api_key_env"] == "FREEHAND_PROFILE_KEY_SECONDARY"
+        assert dummy_secondary_key not in json.dumps(cfg)
+
+        # --model overrides the profile's default model while keeping the profile's endpoint and key.
+        st2, spawned2 = _hub_req(base, hub.token, "/api/assistant/workers", {
+            "prompt": "RUN_MODEL_OVERRIDE",
+            "title": "Override worker",
+            "cwd": str(tmp_path),
+            "profile": "secondary",
+            "model": "secondary-fast-override",
+            "handback": "never",
+        })
+        assert st2 == 200
+        wid2 = spawned2["id"]
+        wait_until(lambda: hub.workers.get_worker(wid2)["status"] == "completed", timeout=10.0)
+        assert srv_secondary.requests[1]["model"] == "secondary-fast-override"
+
+        # Plaintext API key must NEVER appear in workers.sqlite, session metadata, or CLI output.
+        db_bytes = hub.workers.db_path.read_bytes()
+        assert dummy_secondary_key.encode("utf-8") not in db_bytes
+        assert dummy_primary_key.encode("utf-8") not in db_bytes
+        sjson = (session.sessions_dir() / rec["session_id"] / "session.json").read_text(encoding="utf-8")
+        assert dummy_secondary_key not in sjson
+
+        (assistant_home._resolve_home_path() / "hub.json").write_text(
+            json.dumps({"url": base, "token": hub.token, "pid": 1}),
+            encoding="utf-8",
+        )
+        assert cli.main(["worker", "status", wid]) == 0
+        out = capsys.readouterr().out
+        assert "Profile: secondary" in out
+        assert dummy_secondary_key not in out
+
+        # Unknown profile fails loudly with WorkerError and HTTP 400.
+        with pytest.raises(workers_mod.WorkerError, match="ghost-prof"):
+            hub.workers.spawn("FAIL", cwd=tmp_path, profile="ghost-prof")
+        st_bad, err_body = _hub_req(base, hub.token, "/api/assistant/workers", {
+            "prompt": "FAIL",
+            "cwd": str(tmp_path),
+            "profile": "ghost-prof",
+        })
+        assert st_bad == 400
+        assert "ghost-prof" in json.dumps(err_body)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv_primary.close()
+        srv_secondary.close()
+
+
+def test_worker_spawn_worktree_branch_subdir_isolation_and_handback(tmp_path, monkeypatch):
+    repo = _init_git_repo(tmp_path / "repo")
+    untracked_sub = repo / "untracked_sub"
+    untracked_sub.mkdir()
+    plain_dir = tmp_path / "not-a-git-repo"
+    plain_dir.mkdir()
+
+    home = AssistantHome()
+    home.bootstrap()
+
+    handback_payloads: list[str] = []
+
+    def handler(body):
+        payload = _user_payload(body)
+        if payload.startswith("[worker-handback]"):
+            handback_payloads.append(payload)
+            return {"content": "WT_HANDBACK_OK"}
+        if "EDIT_WORKTREE" in _all_text(body) and any(m.get("role") == "tool" for m in body.get("messages") or []):
+            return {"content": "EDITED_ISOLATED_OK"}
+        if "EDIT_WORKTREE" in payload:
+            return {
+                "tool_calls": [
+                    ("bash", {"command": "echo modified-in-wt > README.md && echo extra > wt-only.txt"})
+                ]
+            }
+        return {"content": "WT_TASK_OK"}
+
+    srv = FakeChat([handler] * 20)
+    httpd, hub, _local, base = _start_hub_with_local(tmp_path, max_workers=2)
+    hub.workers.handback_coalesce_s = 0.05
+    try:
+        hub.providers.add_profile(
+            "coder",
+            protocol="openai-chat",
+            api_base=srv.url,
+            model="coder-model",
+            activate=True,
+        )
+
+        # 1. Default branch ray/worker-<wid> + isolated worktree file edits do not dirty source repo.
+        w1 = hub.workers.spawn("EDIT_WORKTREE", title="WT Edit", cwd=repo, worktree=True, handback="never")
+        expected_wt = (hub.workers.db_path.parent / "worktrees" / w1["id"]).resolve()
+        assert w1["worktree_path"] == str(expected_wt)
+        assert w1["worktree_branch"] == f"ray/worker-{w1['id']}"
+        assert w1["source_repo"] == str(repo.resolve())
+        assert w1["cwd"] == str(expected_wt)
+        assert expected_wt.is_dir()
+
+        wait_until(lambda: hub.workers.get_worker(w1["id"])["status"] == "completed", timeout=15.0)
+        assert (expected_wt / "README.md").read_text(encoding="utf-8").strip() == "modified-in-wt"
+        assert (expected_wt / "wt-only.txt").read_text(encoding="utf-8").strip() == "extra"
+        assert (repo / "README.md").read_text(encoding="utf-8").strip() == "initial"
+        assert not (repo / "wt-only.txt").exists()
+        status_proc = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert status_proc.stdout.strip() == ""
+
+        # Assistant-home git auto-commit must never stage or commit worktrees/.
+        home.memory_path.write_text("# MEMORY\n- worktree check\n", encoding="utf-8")
+        commit_res = home.commit_turn(reason="test")
+        assert commit_res["committed"] is True
+        assert not any(f.startswith("worktrees/") or f == "worktrees" for f in commit_res["files"])
+
+        # 2. Subdirectory preservation (committed subdir kept; untracked subdir falls back to worktree root).
+        w_sub = hub.workers.spawn(
+            "SUBDIR_TASK",
+            cwd=repo / "sub",
+            worktree=True,
+            branch="feat/custom-sub",
+            handback="never",
+        )
+        assert w_sub["worktree_branch"] == "feat/custom-sub"
+        assert w_sub["cwd"] == str((Path(w_sub["worktree_path"]) / "sub").resolve())
+        wait_until(lambda: hub.workers.get_worker(w_sub["id"])["status"] == "completed", timeout=10.0)
+
+        w_untracked = hub.workers.spawn(
+            "UNTRACKED_SUB",
+            cwd=untracked_sub,
+            worktree=True,
+            branch="feat/untracked-fallback",
+            handback="never",
+        )
+        assert w_untracked["cwd"] == w_untracked["worktree_path"]
+        wait_until(lambda: hub.workers.get_worker(w_untracked["id"])["status"] == "completed", timeout=10.0)
+
+        # 3. Handback prompt includes profile and worktree/branch metadata.
+        w_hb = hub.workers.spawn(
+            "HANDBACK_META",
+            title="Meta worker",
+            cwd=repo,
+            profile="coder",
+            worktree=True,
+            branch="feat/wt-handback",
+            handback="always",
+        )
+        wait_until(lambda: hub.workers.get_worker(w_hb["id"])["reported_at"] is not None, timeout=15.0)
+        assert len(handback_payloads) == 1
+        assert "profile: `coder`" in handback_payloads[0]
+        assert f"worktree: `{w_hb['worktree_path']}` (branch `feat/wt-handback`)" in handback_payloads[0]
+
+        # 4. Validation failures (fail-loud WorkerError and HTTP 400).
+        with pytest.raises(workers_mod.WorkerError, match="--branch requires --worktree"):
+            hub.workers.spawn("BAD", cwd=repo, worktree=False, branch="feat/orphan")
+        st_no_wt, _ = _hub_req(base, hub.token, "/api/assistant/workers", {
+            "prompt": "BAD",
+            "cwd": str(repo),
+            "branch": "feat/orphan",
+        })
+        assert st_no_wt == 400
+
+        with pytest.raises(workers_mod.WorkerError, match="git repository"):
+            hub.workers.spawn("BAD", cwd=plain_dir, worktree=True)
+        st_non_git, _ = _hub_req(base, hub.token, "/api/assistant/workers", {
+            "prompt": "BAD",
+            "cwd": str(plain_dir),
+            "worktree": True,
+        })
+        assert st_non_git == 400
+
+        for protected in ("main", "MASTER", "Main"):
+            with pytest.raises(workers_mod.WorkerError, match="protected branch"):
+                hub.workers.spawn("BAD", cwd=repo, worktree=True, branch=protected)
+
+        with pytest.raises(workers_mod.WorkerError, match="Invalid git branch name"):
+            hub.workers.spawn("BAD", cwd=repo, worktree=True, branch="bad..name")
+
+        with pytest.raises(workers_mod.WorkerError, match="already exists"):
+            hub.workers.spawn("BAD", cwd=repo, worktree=True, branch="feat/custom-sub")
+
+        # 5. Rollback on SQLite insert failure cleans up both the worktree directory and branch.
+        def _fail_connect():
+            raise sqlite3.OperationalError("simulated insert failure")
+
+        monkeypatch.setattr(hub.workers, "_connect", _fail_connect)
+        with pytest.raises(sqlite3.OperationalError, match="simulated insert failure"):
+            hub.workers.spawn("ROLLBACK", cwd=repo, worktree=True, branch="feat/rollback-check")
+        monkeypatch.undo()
+
+        ref_chk = subprocess.run(
+            ["git", "-C", str(repo), "show-ref", "--verify", "--quiet", "refs/heads/feat/rollback-check"],
+            check=False,
+        )
+        assert ref_chk.returncode != 0
+        wt_list = subprocess.run(
+            ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "feat/rollback-check" not in wt_list
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
+def test_worker_cli_profile_and_worktree_forwarding_and_output(tmp_path, capsys):
+    repo = _init_git_repo(tmp_path / "cli-repo")
+    srv = FakeChat([{"content": "CLI_WORKER_OK"}] * 6)
+    httpd, hub, _local, base = _start_hub_with_local(tmp_path, max_workers=2)
+    hub.workers.handback_coalesce_s = 0.05
+    try:
+        hub.providers.add_profile(
+            "cli-prof",
+            protocol="openai-chat",
+            api_base=srv.url,
+            model="cli-prof-model",
+            activate=True,
+        )
+        (assistant_home._resolve_home_path() / "hub.json").write_text(
+            json.dumps({"url": base, "token": hub.token, "pid": 1}),
+            encoding="utf-8",
+        )
+
+        # Human-readable spawn prints Profile and Worktree (branch ...).
+        rc = cli.main([
+            "worker", "spawn", "CLI_WT_TASK",
+            "--title", "CLI WT",
+            "--cwd", str(repo),
+            "--profile", "cli-prof",
+            "--worktree",
+            "--branch", "feat/cli-wt",
+            "--handback", "never",
+        ])
+        assert rc == 0
+        spawn_out = capsys.readouterr().out
+        assert "Profile: cli-prof" in spawn_out
+        assert "Worktree: " in spawn_out and "(branch feat/cli-wt)" in spawn_out
+
+        listed = hub.workers.list_workers(limit=10)["workers"]
+        assert len(listed) == 1
+        rec = listed[0]
+        assert rec["profile"] == "cli-prof"
+        assert rec["worktree_branch"] == "feat/cli-wt"
+        assert rec["source_repo"] == str(repo.resolve())
+        wait_until(lambda: hub.workers.get_worker(rec["id"])["status"] == "completed", timeout=10.0)
+
+        # Human-readable status prints Profile and Worktree (branch ...).
+        assert cli.main(["worker", "status", rec["id"]]) == 0
+        status_out = capsys.readouterr().out
+        assert "Profile: cli-prof" in status_out
+        assert f"Worktree: {rec['worktree_path']} (branch feat/cli-wt)" in status_out
+
+        # CLI forwards --branch without --worktree and surfaces server validation error cleanly.
+        rc_no_wt = cli.main([
+            "worker", "spawn", "BAD",
+            "--cwd", str(repo),
+            "--branch", "feat/no-wt",
+        ])
+        assert rc_no_wt == 1
+        assert "--branch requires --worktree" in capsys.readouterr().err
+
+        # CLI surfaces unknown profile error cleanly.
+        rc_bad_prof = cli.main([
+            "worker", "spawn", "BAD",
+            "--cwd", str(repo),
+            "--profile", "missing-prof",
+        ])
+        assert rc_bad_prof == 1
+        assert "missing-prof" in capsys.readouterr().err
     finally:
         httpd.shutdown()
         httpd.server_close()
