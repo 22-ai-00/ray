@@ -1542,8 +1542,6 @@ class Handler(BaseHTTPRequestHandler):
                     model=data.get("model"),
                     provider=data.get("provider"),
                     profile=data.get("profile"),
-                    worktree=bool(data.get("worktree", False)),
-                    branch=data.get("branch"),
                     max_turns=data.get("max_turns"),
                     max_cost_usd=data.get("max_cost_usd"),
                 )
