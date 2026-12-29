@@ -139,6 +139,20 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Upstream Runtime Hardening & Optional Per-Turn Refusal Fallback (`v0.2.35`)
+
+- **Selective upstream FreeHand runtime/provider/MCP/concurrency hardening (PR #27)**: cherries 9 core fixes from
+  `microsoft/FreeHand` — streamed OpenAI Chat tool-call assembly without unique `index`, interrupted Anthropic
+  stream retry (`httpx`/`httpx2`) and unexpected turn-failure persistence, Responses API removed-reasoning
+  pruning, HTTP 413 payload errors no longer misclassified as context overflow, post-compaction continuation
+  recovery without repeating rejected summaries, offline/mid-turn transcript-edit safety, thread-ID temp files in
+  `auth.Store._write_private`, and persistent MCP busy-server preservation with serialized concurrent starts.
+- **Optional per-turn `refusal_fallback` for `stopped_refusal` (PR #26)**: configurable single-turn fallback
+  profile in `providers.json` (`ray provider fallback refusal <profile>` / `--clear`) retries `stopped_refusal`
+  once without mutating `active` or triggering primary cooldown, and restores both profiled and unprofiled
+  original session configs (in-memory `agent.cfg`, persisted `config.json`, and provider protocol if switched)
+  in `finally`.
+
 ### Cron Profile Routing, Post-Restart Update Receipts & Feishu Inline `@` Auto-Text (`v0.2.34`)
 
 - **Named profile routing for scheduled workers (`ray cron`)**: `ray cron add --profile <name>` and
