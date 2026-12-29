@@ -984,6 +984,7 @@ class FeishuAdapter(PlatformAdapter):
         on_channel_reload: Callable[[], Any] | None = None,
         on_secret_saved: Callable[[dict[str, Any]], Any] | None = None,
         on_stop_turn: Callable[..., Any] | None = None,
+        on_refusal_action: Callable[..., Any] | None = None,
         home_root: Path | None = None,
     ) -> None:
         self.config = dict(config or {})
@@ -1010,6 +1011,7 @@ class FeishuAdapter(PlatformAdapter):
         self._on_channel_reload = on_channel_reload
         self._on_secret_saved = on_secret_saved
         self._on_stop_turn = on_stop_turn
+        self._on_refusal_action = on_refusal_action
         self._home_root = Path(home_root).expanduser() if home_root is not None else None
         self._secret_nonces: dict[str, dict[str, Any]] = {}
         self._bot_info: dict[str, Any] = {}
@@ -1683,6 +1685,7 @@ class FeishuAdapter(PlatformAdapter):
         on_channel_reload: Callable[[], Any] | None = None,
         on_secret_saved: Callable[[dict[str, Any]], Any] | None = None,
         on_stop_turn: Callable[..., Any] | None = None,
+        on_refusal_action: Callable[..., Any] | None = None,
         home_root: Path | None = None,
     ) -> None:
         """Attach owner-gate, secret stores, and hot-reload callbacks for card actions."""
@@ -1700,6 +1703,8 @@ class FeishuAdapter(PlatformAdapter):
             self._on_secret_saved = on_secret_saved
         if on_stop_turn is not None and self._on_stop_turn is None:
             self._on_stop_turn = on_stop_turn
+        if on_refusal_action is not None and self._on_refusal_action is None:
+            self._on_refusal_action = on_refusal_action
         if home_root is not None and self._home_root is None:
             self._home_root = Path(home_root).expanduser()
 
@@ -1817,6 +1822,19 @@ class FeishuAdapter(PlatformAdapter):
             "expires_in_s": int(max(1.0, float(ttl_s))),
             "notify_on_save": bool(notify_on_save),
         }
+
+    def send_interactive_card(
+        self,
+        chat_id: str,
+        card: dict[str, Any],
+        *,
+        reply_to: str | None = None,
+    ) -> str:
+        """Send a pre-built Card JSON 2.0 interactive card and return its message_id."""
+        clean_chat = str(chat_id or "").strip()
+        if not clean_chat or not isinstance(card, dict):
+            return ""
+        return str(self._deliver_raw(clean_chat, "interactive", card, reply_to) or "")
 
     def _trigger_bg(self, fn: Callable[..., Any] | None, *args: Any) -> None:
         if fn is None:
@@ -1975,6 +1993,110 @@ class FeishuAdapter(PlatformAdapter):
             if stopped:
                 return {"toast": {"type": "info", "content": t("正在停止当前任务…", "Stopping current turn…")}}
             return {"toast": {"type": "info", "content": t("当前任务已结束", "Turn already finished.")}}
+
+        # Route interactive refusal recovery callbacks (retry / switch-model & retry).
+        if ray_action in ("refusal_retry", "refusal_switch_retry"):
+            act_chat = open_chat_id or str(value.get("chat_id") or "").strip()
+            refusal_token = str(value.get("refusal_token") or "").strip()
+            target_profile = str(value.get("target_profile") or "").strip()
+            if not self._is_authorized_owner(operator_id):
+                logger.warning("Feishu %s rejected: unauthorized operator", ray_action)
+                return {
+                    "toast": {
+                        "type": "error",
+                        "content": t(
+                            "仅已配对的主人可重试或切换模型",
+                            "Only a paired owner may retry or switch models.",
+                        ),
+                    }
+                }
+            if self._on_refusal_action is None:
+                return {
+                    "toast": {
+                        "type": "info",
+                        "content": t("当前操作已不可用，请直接重发或使用 /model 切换",
+                                     "Action unavailable; please resend or use /model."),
+                    }
+                }
+            try:
+                result = self._on_refusal_action(
+                    action=ray_action,
+                    platform="feishu",
+                    chat_id=act_chat,
+                    sender_id=operator_id,
+                    message_id=open_message_id,
+                    refusal_token=refusal_token,
+                    target_profile=target_profile,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Feishu %s handler failed: %s", ray_action, type(exc).__name__)
+                return {
+                    "toast": {
+                        "type": "error",
+                        "content": t("重试失败，请稍后手动重发", "Retry failed; please resend manually."),
+                    }
+                }
+            res_dict = result if isinstance(result, dict) else {"ok": bool(result), "started": bool(result)}
+            if res_dict.get("authorized") is False:
+                return {
+                    "toast": {
+                        "type": "error",
+                        "content": t(
+                            "仅已配对的主人可重试或切换模型",
+                            "Only a paired owner may retry or switch models.",
+                        ),
+                    }
+                }
+            reason = str(res_dict.get("reason") or "").strip()
+            if res_dict.get("started"):
+                switched = str(res_dict.get("model") or res_dict.get("switched_to") or "").strip()
+                if ray_action == "refusal_switch_retry" and switched:
+                    return {
+                        "toast": {
+                            "type": "success",
+                            "content": t(
+                                f"已切换至 {switched} 并开始重试…",
+                                f"Switched to {switched} and retrying…",
+                            ),
+                        }
+                    }
+                return {
+                    "toast": {
+                        "type": "info",
+                        "content": t("正在重试上一轮请求…", "Retrying previous request…"),
+                    }
+                }
+            if reason == "busy":
+                return {
+                    "toast": {
+                        "type": "warning",
+                        "content": t("当前会话正在处理中，请稍后再点击",
+                                     "Session is currently busy; please try again shortly."),
+                    }
+                }
+            if reason in ("expired", "not_found", "chat_mismatch"):
+                return {
+                    "toast": {
+                        "type": "info",
+                        "content": t("该重试按钮已过期或已使用，请直接重发消息",
+                                     "This retry button has expired or was already used; please resend."),
+                    }
+                }
+            if reason == "profile_not_found":
+                return {
+                    "toast": {
+                        "type": "error",
+                        "content": t("备选模型配置不存在，请使用 /model 手动切换",
+                                     "Target model profile not found; use /model to switch."),
+                    }
+                }
+            return {
+                "toast": {
+                    "type": "error",
+                    "content": t("无法执行该操作，请直接重发或使用 /model 切换",
+                                 "Could not complete action; please resend or use /model."),
+                }
+            }
 
         # Owner-only gate MUST run before inspecting or consuming any nonce.
         if not self._is_authorized_owner(operator_id):
@@ -3220,6 +3342,7 @@ class FeishuAdapter(PlatformAdapter):
         answer_md: str,
         process_panel: dict[str, Any] | None = None,
         footer_text: str = "",
+        action_elements: Sequence[dict[str, Any]] = (),
         chat_id: str = "",
         reply_to: str = "",
         attachments: Sequence[Attachment] = (),
@@ -3259,6 +3382,7 @@ class FeishuAdapter(PlatformAdapter):
             answer_md,
             process_panel=process_panel,
             footer_text=footer_text,
+            extra_elements=action_elements,
             upload_image=_cached_lookup,
             resolve_dirs=resolve_dirs,
             max_chunk_chars=self.max_message_chars,

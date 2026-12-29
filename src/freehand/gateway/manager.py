@@ -37,8 +37,11 @@ from freehand.gateway.feishu_card import (
     build_cot_timeline_markdown,
     build_live_process_markdown,
     build_live_progress_markdown,
+    build_refusal_action_row,
+    build_refusal_card,
     format_cot_card_title,
     format_live_status_markdown,
+    format_stopped_refusal_notice,
     format_turn_footer,
     sanitize_process_text,
 )
@@ -142,6 +145,20 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
 
 def _finalize_accepts_attachments(fn: Any) -> bool:
     return _accepts_kwarg(fn, "attachments")
+
+
+def _finalize_accepts_action_elements(fn: Any) -> bool:
+    return _accepts_kwarg(fn, "action_elements")
+
+
+_REFUSAL_CAT_RE = re.compile(r"declined this turn\s*\(([^)]{1,64})\)", re.IGNORECASE)
+_REFUSAL_CONTEXT_TTL_S = 1800.0
+_REFUSAL_CONTEXT_MAX = 64
+
+
+def _extract_refusal_category(summary: str) -> str:
+    m = _REFUSAL_CAT_RE.search(str(summary or ""))
+    return m.group(1).strip() if m else ""
 
 
 def _extract_step_summary(ev: dict[str, Any]) -> str:
@@ -1044,6 +1061,9 @@ class _DeliveryStream:
                     final = step_text.strip() or last_text.strip()
                     status = str(ev.get("status") or "")
                     summary = str(ev.get("summary") or "").strip()
+                    refusal_retry_val: dict[str, Any] | None = None
+                    refusal_switch_val: dict[str, Any] | None = None
+                    alt_label = ""
                     if status in ("interrupted", "aborted", "stopped", "cancelled"):
                         if final:
                             stopped_tag = i18n.tr("[已停止]", "[Stopped]")
@@ -1052,6 +1072,47 @@ class _DeliveryStream:
                             body = i18n.tr("已停止。", "Stopped.")
                         else:
                             body = i18n.tr("[已停止]", "[Stopped]")
+                    elif status in ("stopped_refusal", "refused"):
+                        eff_lang_ref = i18n.resolve_language()
+                        cfg_ref = getattr(getattr(self.controller, "agent", None), "cfg", None)
+                        refusal_model = str(cfg_ref.get("model") or "").strip() if isinstance(cfg_ref, dict) else ""
+                        refusal_category = _extract_refusal_category(summary)
+                        alt_profile, alt_label = self.manager._pick_refusal_fallback_profile(refusal_model)
+                        refusal_token = self.manager._register_refusal_context(
+                            platform=self.adapter.platform,
+                            chat_id=self.chat_id,
+                            controller=self.controller,
+                            reply_to=self.reply_to or "",
+                            alt_profile=alt_profile,
+                        )
+                        refusal_has_actions = bool(refusal_token and self.adapter.platform == "feishu")
+                        refusal_retry_val = (
+                            {
+                                "ray_action": "refusal_retry",
+                                "refusal_token": refusal_token,
+                                "chat_id": self.chat_id,
+                            }
+                            if refusal_has_actions
+                            else None
+                        )
+                        refusal_switch_val = (
+                            {
+                                "ray_action": "refusal_switch_retry",
+                                "refusal_token": refusal_token,
+                                "chat_id": self.chat_id,
+                                "target_profile": alt_profile,
+                            }
+                            if (refusal_has_actions and alt_profile)
+                            else None
+                        )
+                        refusal_notice = format_stopped_refusal_notice(
+                            model=refusal_model,
+                            category=refusal_category,
+                            alt_model_hint=alt_label or alt_profile,
+                            has_actions=refusal_has_actions,
+                            lang=eff_lang_ref,
+                        )
+                        body = f"{final}\n\n---\n\n{refusal_notice}" if final else refusal_notice
                     elif status == "error":
                         body = (
                             i18n.tr(f"错误：{summary}", f"Error: {summary}")
@@ -1104,14 +1165,48 @@ class _DeliveryStream:
                                     pass
                             is_aborted = status in ("interrupted", "aborted", "stopped", "cancelled")
                             if not (is_aborted and not final and turn_card_handle is not None):
-                                self._safe_send(
-                                    OutboundMessage(
-                                        chat_id=self.chat_id,
-                                        text=body,
-                                        attachments=attachments,
-                                        reply_to=self.reply_to,
+                                sent_refusal_card = False
+                                if (
+                                    status in ("stopped_refusal", "refused")
+                                    and refusal_retry_val is not None
+                                    and hasattr(self.adapter, "send_interactive_card")
+                                ):
+                                    cfg_cot = getattr(getattr(self.controller, "agent", None), "cfg", None)
+                                    cot_model = (
+                                        str(cfg_cot.get("model") or "").strip() if isinstance(cfg_cot, dict) else ""
                                     )
-                                )
+                                    cot_footer = format_turn_footer(
+                                        status=status,
+                                        elapsed_s=elapsed_s,
+                                        model=cot_model,
+                                        lang=eff_lang,
+                                    )
+                                    ref_card = build_refusal_card(
+                                        body,
+                                        retry_value=refusal_retry_val,
+                                        switch_value=refusal_switch_val,
+                                        switch_label=alt_label,
+                                        footer_text=cot_footer,
+                                        lang=eff_lang,
+                                    )
+                                    try:
+                                        mid = self.adapter.send_interactive_card(
+                                            self.chat_id,
+                                            ref_card,
+                                            reply_to=self.reply_to,
+                                        )
+                                        sent_refusal_card = bool(mid)
+                                    except Exception:  # noqa: BLE001
+                                        sent_refusal_card = False
+                                if not sent_refusal_card:
+                                    self._safe_send(
+                                        OutboundMessage(
+                                            chat_id=self.chat_id,
+                                            text=body,
+                                            attachments=attachments,
+                                            reply_to=self.reply_to,
+                                        )
+                                    )
                             self._clear_thinking_reactions()
                         else:
                             if display_mode == "verbose":
@@ -1147,6 +1242,19 @@ class _DeliveryStream:
                             }
                             if _finalize_accepts_attachments(self.adapter.finalize_turn_card):
                                 fin_kwargs["attachments"] = attachments
+                            if (
+                                status in ("stopped_refusal", "refused")
+                                and refusal_retry_val is not None
+                                and _finalize_accepts_action_elements(self.adapter.finalize_turn_card)
+                            ):
+                                action_row = build_refusal_action_row(
+                                    retry_value=refusal_retry_val,
+                                    switch_value=refusal_switch_val,
+                                    switch_label=alt_label,
+                                    lang=eff_lang,
+                                )
+                                if action_row is not None:
+                                    fin_kwargs["action_elements"] = [action_row]
                             try:
                                 _call_adapter_maybe_async(
                                     self.adapter,
@@ -1246,6 +1354,8 @@ class GatewayManager:
         self._triage_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self._managed_specs: dict[str, str] = {}
         self._peer_bot_turns: dict[str, list[float]] = {}
+        self._last_turn_inputs: dict[tuple[str, str], dict[str, Any]] = {}
+        self._refusal_contexts: dict[str, dict[str, Any]] = {}
         self.started = False
         self._closed = False
 
@@ -1694,6 +1804,237 @@ class GatewayManager:
         self._cancel_busy_bursts_for_chat(clean_plat, clean_chat)
         return {"ok": True, "authorized": True, "stopped": True}
 
+    def _record_last_turn_input(
+        self,
+        *,
+        platform: str,
+        chat_id: str,
+        framed_text: str,
+        images: list[dict[str, Any]] | None = None,
+        reply_to: str = "",
+        is_peer_bot: bool = False,
+        session_id: str = "",
+    ) -> None:
+        key = (str(platform or "").strip(), str(chat_id or "").strip())
+        if not key[0] or not key[1] or not str(framed_text or "").strip():
+            return
+        with self._lock:
+            self._last_turn_inputs[key] = {
+                "framed_text": str(framed_text),
+                "images": list(images or []),
+                "reply_to": str(reply_to or ""),
+                "is_peer_bot": bool(is_peer_bot),
+                "session_id": str(session_id or ""),
+                "recorded_at": time.time(),
+            }
+
+    def _pick_refusal_fallback_profile(self, current_model: str = "") -> tuple[str, str]:
+        """Return (profile_name, display_label) for the first alternate fallback profile, or ('', '')."""
+        store = getattr(self.hub, "providers", None)
+        if store is None or not hasattr(store, "readonly_summary"):
+            return "", ""
+        try:
+            summary = store.readonly_summary()
+        except Exception:  # noqa: BLE001
+            return "", ""
+        if not isinstance(summary, dict):
+            return "", ""
+        active = str(summary.get("active") or "").strip()
+        fallbacks = summary.get("fallbacks") if isinstance(summary.get("fallbacks"), list) else []
+        profiles_list = summary.get("profiles") if isinstance(summary.get("profiles"), list) else []
+        prof_map: dict[str, dict[str, Any]] = {
+            str(p.get("name") or "").strip(): p
+            for p in profiles_list
+            if isinstance(p, dict) and str(p.get("name") or "").strip()
+        }
+        cur_m = str(current_model or "").strip()
+        for fb_name in fallbacks:
+            cand = str(fb_name or "").strip()
+            if not cand or cand == active:
+                continue
+            prof = prof_map.get(cand)
+            if not prof:
+                continue
+            cand_model = str(prof.get("model") or "").strip()
+            if cur_m and cand_model and cand_model == cur_m:
+                continue
+            return cand, (cand_model or cand)
+        return "", ""
+
+    def _prune_refusal_contexts_locked(self, now: float) -> None:
+        expired = [
+            tok
+            for tok, ctx in self._refusal_contexts.items()
+            if float(ctx.get("expires_at") or 0.0) <= now
+        ]
+        for tok in expired:
+            self._refusal_contexts.pop(tok, None)
+
+    def _register_refusal_context(
+        self,
+        *,
+        platform: str,
+        chat_id: str,
+        controller: Controller,
+        reply_to: str = "",
+        alt_profile: str = "",
+        now: float | None = None,
+    ) -> str:
+        clean_plat = str(platform or "").strip()
+        clean_chat = str(chat_id or "").strip()
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            last_in = self._last_turn_inputs.get((clean_plat, clean_chat))
+            if not last_in:
+                return ""
+            self._prune_refusal_contexts_locked(ts)
+            while len(self._refusal_contexts) >= _REFUSAL_CONTEXT_MAX:
+                oldest = min(
+                    self._refusal_contexts.items(),
+                    key=lambda kv: float(kv[1].get("created_at") or 0.0),
+                )[0]
+                self._refusal_contexts.pop(oldest, None)
+            tok = uuid.uuid4().hex[:16]
+            session_id = str(getattr(getattr(controller, "dir", None), "name", "") or last_in.get("session_id") or "")
+            self._refusal_contexts[tok] = {
+                "platform": clean_plat,
+                "chat_id": clean_chat,
+                "session_id": session_id,
+                "framed_text": str(last_in.get("framed_text") or ""),
+                "images": list(last_in.get("images") or []),
+                "reply_to": str(reply_to or last_in.get("reply_to") or ""),
+                "is_peer_bot": bool(last_in.get("is_peer_bot", False)),
+                "alt_profile": str(alt_profile or ""),
+                "created_at": ts,
+                "expires_at": ts + _REFUSAL_CONTEXT_TTL_S,
+            }
+            return tok
+
+    def handle_refusal_action(
+        self,
+        *,
+        action: str,
+        platform: str,
+        chat_id: str,
+        sender_id: str,
+        message_id: str = "",
+        refusal_token: str = "",
+        target_profile: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Owner-gated interactive refusal recovery handler (retry or switch-model & retry)."""
+        clean_action = str(action or "").strip()
+        clean_plat = str(platform or "feishu").strip()
+        clean_chat = str(chat_id or "").strip()
+        clean_sender = str(sender_id or "").strip()
+        clean_token = str(refusal_token or "").strip()
+        if not self.store.is_owner(clean_plat, clean_sender):
+            logger.warning("Gateway %s rejected for unauthorized sender on %s", clean_action, clean_plat)
+            return {"ok": False, "authorized": False, "started": False, "reason": "unauthorized"}
+
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._prune_refusal_contexts_locked(ts)
+            ctx = self._refusal_contexts.get(clean_token)
+            if ctx is None:
+                return {"ok": False, "authorized": True, "started": False, "reason": "expired"}
+            if clean_chat and ctx.get("chat_id") and ctx["chat_id"] != clean_chat:
+                return {"ok": False, "authorized": True, "started": False, "reason": "chat_mismatch"}
+            ctx_snap = dict(ctx)
+
+        eff_chat = str(ctx_snap.get("chat_id") or clean_chat).strip()
+        controller: Controller | None = None
+        sid = str(ctx_snap.get("session_id") or "").strip()
+        if sid and sid in getattr(self.hub, "controllers", {}):
+            controller = self.hub.controllers[sid]
+        if controller is None:
+            binding = self.store.get_binding(clean_plat, eff_chat) if eff_chat else None
+            if binding and binding.get("mode") == "project":
+                bsid = binding.get("session_id")
+                if isinstance(bsid, str) and bsid in self.hub.controllers:
+                    controller = self.hub.controllers[bsid]
+            else:
+                csid = assistant_home.get_canonical_session_id()
+                if csid:
+                    controller = self.hub.controllers.get(csid)
+        if controller is None:
+            return {"ok": False, "authorized": True, "started": False, "reason": "no_controller"}
+        if getattr(controller, "busy", False):
+            return {"ok": False, "authorized": True, "started": False, "reason": "busy"}
+
+        switched_to = ""
+        switched_model = ""
+        if clean_action == "refusal_switch_retry":
+            cand_prof = str(target_profile or ctx_snap.get("alt_profile") or "").strip()
+            store = getattr(self.hub, "providers", None)
+            if not cand_prof or store is None:
+                return {"ok": False, "authorized": True, "started": False, "reason": "profile_not_found"}
+            try:
+                hub_url = str(getattr(self.hub, "url", "") or "").rstrip("/")
+                hub_token = str(
+                    getattr(self.hub, "bridge_token", "") or getattr(self.hub, "token", "") or ""
+                )
+                prof, overrides = store.use_profile(
+                    cand_prof,
+                    bridge_url=f"{hub_url}/api/bridge/v1" if hub_url else "",
+                    bridge_token=hub_token if hub_url else "",
+                )
+                fb_state = getattr(self.hub, "fallback_state", None)
+                if fb_state is not None:
+                    fb_state.clear()
+                controller.apply_provider_profile(overrides)
+                switched_to = str(prof.get("name") or cand_prof)
+                switched_model = str(prof.get("model") or switched_to)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Gateway refusal switch_profile failed for %s: %s", cand_prof, type(exc).__name__)
+                return {"ok": False, "authorized": True, "started": False, "reason": "profile_not_found"}
+
+        adapter = self.adapters.get(clean_plat)
+        ctrl_sid = str(getattr(getattr(controller, "dir", None), "name", "") or sid or "canonical")
+        key = (ctrl_sid, clean_plat, eff_chat)
+        created_stream: _DeliveryStream | None = None
+        if adapter is not None:
+            stream, created = self._ensure_delivery_stream(
+                key,
+                controller,
+                adapter,
+                eff_chat,
+                str(ctx_snap.get("reply_to") or "") or None,
+                force_new=True,
+                is_peer_bot=bool(ctx_snap.get("is_peer_bot", False)),
+            )
+            created_stream = stream if created else None
+
+        try:
+            controller.send(
+                str(ctx_snap.get("framed_text") or ""),
+                images=list(ctx_snap.get("images") or []),
+                mode="steer",
+                source=f"gateway:{clean_plat}",
+                origin={
+                    "platform": clean_plat,
+                    "chat_id": eff_chat,
+                    "reply_to": str(ctx_snap.get("reply_to") or ""),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            if created_stream is not None:
+                created_stream.stop()
+                self._drop_delivery(key, created_stream)
+            logger.warning("Gateway %s resend failed: %s", clean_action, type(exc).__name__)
+            return {"ok": False, "authorized": True, "started": False, "reason": "send_failed"}
+
+        with self._lock:
+            self._refusal_contexts.pop(clean_token, None)
+        return {
+            "ok": True,
+            "authorized": True,
+            "started": True,
+            "action": clean_action,
+            "switched_to": switched_to,
+            "model": switched_model,
+        }
+
     def _bind_adapter_hooks(self, platform: str, adapter: PlatformAdapter) -> None:
         if platform == "feishu" and hasattr(adapter, "bind_secret_context"):
             adapter.bind_secret_context(
@@ -1704,6 +2045,7 @@ class GatewayManager:
                 on_channel_reload=self.reload,
                 on_secret_saved=self._on_secret_card_saved,
                 on_stop_turn=self.handle_stop_turn_action,
+                on_refusal_action=self.handle_refusal_action,
             )
 
     def _build_default_adapters(self) -> dict[str, PlatformAdapter]:
@@ -2783,6 +3125,15 @@ class GatewayManager:
             try:
                 expanded = self.hub.expand(controller, raw_text)
                 framed = self._frame_inbound_text(msg, expanded)
+                self._record_last_turn_input(
+                    platform=msg.platform,
+                    chat_id=msg.chat_id,
+                    framed_text=framed,
+                    images=[],
+                    reply_to=msg.message_id or "",
+                    is_peer_bot=is_peer_bot,
+                    session_id=str(getattr(getattr(controller, "dir", None), "name", "") or ""),
+                )
                 outcome = controller.send(
                     framed,
                     images=[],
@@ -3006,9 +3357,19 @@ class GatewayManager:
 
         try:
             expanded = self.hub.expand(controller, text)
+            framed_2 = self._frame_inbound_text(msg, expanded)
+            self._record_last_turn_input(
+                platform=msg.platform,
+                chat_id=msg.chat_id,
+                framed_text=framed_2,
+                images=images,
+                reply_to=msg.message_id or "",
+                is_peer_bot=is_peer_bot,
+                session_id=str(getattr(getattr(controller, "dir", None), "name", "") or ""),
+            )
             send_mode = "queue" if (is_busy and getattr(msg, "is_bot", False)) else "steer"
             outcome = controller.send(
-                self._frame_inbound_text(msg, expanded),
+                framed_2,
                 images=images,
                 mode=send_mode,
                 source=f"gateway:{msg.platform}",

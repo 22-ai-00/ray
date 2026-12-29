@@ -794,7 +794,9 @@ def test_cot_card_spec_title_timeline_and_adapter_lifecycle():
     assert format_cot_card_title(status="interrupted", lang="en") == "Stopped"
     assert format_cot_card_title(status="error", lang="zh") == "执行出错"
     assert format_cot_card_title(status="failed", lang="en") == "Error"
-    assert format_cot_card_title(status="refused", lang="zh") == "已拒绝"
+    assert format_cot_card_title(status="refused", lang="zh") == "上游安全拦截"
+    assert format_cot_card_title(status="stopped_refusal", lang="zh") == "上游安全拦截"
+    assert format_cot_card_title(status="stopped_refusal", lang="en") == "Upstream safety filter"
 
     # Interleaved timeline rendering with redaction, exit codes, URL protection, and byte cap.
     oauth = "https://accounts.example.test/verify?flow_id=abc_123&user_code=XYZ"

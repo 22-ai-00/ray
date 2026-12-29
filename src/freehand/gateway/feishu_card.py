@@ -1234,7 +1234,7 @@ def format_turn_footer(
     elif st in ("interrupted", "aborted", "stopped", "cancelled"):
         label = i18n.tr("已停止", "Stopped", lang=eff_lang)
     elif st in ("refused", "stopped_refusal"):
-        label = i18n.tr("已拒绝", "Refused", lang=eff_lang)
+        label = i18n.tr("上游安全拦截", "Upstream safety filter", lang=eff_lang)
     else:
         label = i18n.tr("出错", "Error", lang=eff_lang)
 
@@ -1457,7 +1457,7 @@ def format_cot_card_title(
     if st in ("error", "failed"):
         return i18n.tr("执行出错", "Error", lang=eff_lang)
     if st in ("refused", "stopped_refusal"):
-        return i18n.tr("已拒绝", "Refused", lang=eff_lang)
+        return i18n.tr("上游安全拦截", "Upstream safety filter", lang=eff_lang)
 
     count = max(0, int(tool_count or 0))
     parts: list[str] = []
@@ -2173,11 +2173,196 @@ def _card_json_bytes(card: dict[str, Any]) -> int:
     return len(json.dumps(card, ensure_ascii=False).encode("utf-8"))
 
 
+
+
+def format_stopped_refusal_notice(
+    *,
+    model: str = "",
+    category: str = "",
+    alt_model_hint: str = "",
+    has_actions: bool = False,
+    lang: str = "zh",
+) -> str:
+    """Format a transparent explanation when an upstream safety classifier stops a turn."""
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
+    clean_model = sanitize_process_text(model, limit=64) if model else ""
+    clean_cat = sanitize_process_text(category, limit=48) if category else ""
+    if clean_cat.lower() in ("unknown", "none", "refusal"):
+        clean_cat = ""
+    clean_alt = sanitize_process_text(alt_model_hint, limit=64) if alt_model_hint else ""
+
+    if eff_lang == "zh":
+        meta_parts: list[str] = []
+        if clean_model:
+            meta_parts.append(f"模型 `{clean_model}`")
+        if clean_cat:
+            meta_parts.append(f"分类 `{clean_cat}`")
+        meta = f"（{' · '.join(meta_parts)}）" if meta_parts else ""
+        head = f"⚠️ **上游安全分类器误拒/拦截了本轮响应**{meta}"
+        body = (
+            "本轮由上游模型服务商的安全分类器直接中断，**并非助手主动拒答**；"
+            "被拦截的输出未写入对话历史，也未执行任何工具。"
+        )
+        if has_actions:
+            if clean_alt:
+                hint = (
+                    f"可点击下方按钮**重试本轮**或**切至 `{clean_alt}` 并重试**；"
+                    "若包含带员工姓名/工号水印的截图，建议先提取纯文本再继续。"
+                )
+            else:
+                hint = (
+                    "可点击下方按钮**重试本轮**，或通过 `/model <名称>` 切换模型后重试；"
+                    "若包含带员工姓名/工号水印的截图，建议先提取纯文本再继续。"
+                )
+        else:
+            if clean_alt:
+                hint = (
+                    f"你可以直接重发重试，或执行 `/model {clean_alt}` 切换模型后重试；"
+                    "若包含带员工姓名/工号水印的截图，建议先提取纯文本再继续。"
+                )
+            else:
+                hint = (
+                    "你可以直接重发重试，或通过 `/model <名称>` 切换模型后重试；"
+                    "若包含带员工姓名/工号水印的截图，建议先提取纯文本再继续。"
+                )
+        return f"{head}\n\n{body}\n\n{hint}"
+
+    meta_parts = []
+    if clean_model:
+        meta_parts.append(f"model `{clean_model}`")
+    if clean_cat:
+        meta_parts.append(f"category `{clean_cat}`")
+    meta = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+    head = f"⚠️ **Blocked by upstream safety classifier**{meta}"
+    body = (
+        "The upstream model provider's safety filter stopped this turn (often a false positive)—"
+        "**this was not the assistant refusing to help**. Nothing from the blocked response was kept or executed."
+    )
+    if has_actions:
+        if clean_alt:
+            hint = (
+                f"Click below to **Retry turn** or **Switch to `{clean_alt}` & Retry**; "
+                "if a watermarked screenshot was attached, extracting plain text first often avoids false positives."
+            )
+        else:
+            hint = (
+                "Click below to **Retry turn**, or switch models with `/model <name>`; "
+                "if a watermarked screenshot was attached, extracting plain text first often avoids false positives."
+            )
+    else:
+        if clean_alt:
+            hint = (
+                f"You can retry directly or run `/model {clean_alt}` to switch models; "
+                "if a watermarked screenshot was attached, extracting plain text first often avoids false positives."
+            )
+        else:
+            hint = (
+                "You can retry directly or switch models with `/model <name>`; "
+                "if a watermarked screenshot was attached, extracting plain text first often avoids false positives."
+            )
+    return f"{head}\n\n{body}\n\n{hint}"
+
+
+def build_refusal_action_row(
+    *,
+    retry_value: dict[str, Any] | None = None,
+    switch_value: dict[str, Any] | None = None,
+    switch_label: str = "",
+    lang: str = "zh",
+) -> dict[str, Any] | None:
+    """Build a Card JSON 2.0 button row for one-click retry / switch-model recovery after refusal."""
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
+    columns: list[dict[str, Any]] = []
+    if isinstance(retry_value, dict) and retry_value:
+        payload = dict(retry_value)
+        columns.append({
+            "tag": "column",
+            "width": "auto",
+            "vertical_align": "center",
+            "elements": [
+                {
+                    "tag": "button",
+                    "name": "ray_refusal_retry_btn",
+                    "type": "default",
+                    "size": "small",
+                    "text": {
+                        "tag": "plain_text",
+                        "content": i18n.tr("🔄 重试本轮", "🔄 Retry turn", lang=eff_lang),
+                    },
+                    "value": payload,
+                    "behaviors": [{"type": "callback", "value": dict(payload)}],
+                }
+            ],
+        })
+    if isinstance(switch_value, dict) and switch_value:
+        payload = dict(switch_value)
+        clean_label = sanitize_process_text(switch_label, limit=28) if switch_label else ""
+        if eff_lang == "zh":
+            btn_text = f"🔀 切至 {clean_label} 并重试" if clean_label else "🔀 切换备选模型并重试"
+        else:
+            btn_text = f"🔀 Switch to {clean_label} & Retry" if clean_label else "🔀 Switch model & Retry"
+        columns.append({
+            "tag": "column",
+            "width": "auto",
+            "vertical_align": "center",
+            "elements": [
+                {
+                    "tag": "button",
+                    "name": "ray_refusal_switch_btn",
+                    "type": "primary",
+                    "size": "small",
+                    "text": {
+                        "tag": "plain_text",
+                        "content": btn_text,
+                    },
+                    "value": payload,
+                    "behaviors": [{"type": "callback", "value": dict(payload)}],
+                }
+            ],
+        })
+    if not columns:
+        return None
+    return {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "horizontal_align": "left",
+        "columns": columns,
+    }
+
+
+def build_refusal_card(
+    body_md: str,
+    *,
+    retry_value: dict[str, Any] | None = None,
+    switch_value: dict[str, Any] | None = None,
+    switch_label: str = "",
+    footer_text: str = "",
+    lang: str = "zh",
+) -> dict[str, Any]:
+    """Build a standalone Card JSON 2.0 refusal explanation card with optional recovery buttons."""
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
+    action_row = build_refusal_action_row(
+        retry_value=retry_value,
+        switch_value=switch_value,
+        switch_label=switch_label,
+        lang=eff_lang,
+    )
+    extra = [action_row] if action_row is not None else []
+    cards, _ = build_final_turn_card(
+        body_md,
+        footer_text=footer_text,
+        extra_elements=extra,
+    )
+    return cards[0]
+
+
 def build_final_turn_card(
     answer_md: str,
     *,
     process_panel: dict[str, Any] | None = None,
     footer_text: str = "",
+    extra_elements: Sequence[dict[str, Any]] = (),
     upload_image: Callable[[bytes], str | None] | None = None,
     resolve_dirs: Sequence[Path | str] | None = None,
     max_chunk_chars: int = MAX_MESSAGE_CHARS,
@@ -2212,6 +2397,10 @@ def build_final_turn_card(
             cards.append(card)
         if process_panel is not None:
             cards[0]["body"]["elements"].insert(0, process_panel)
+        if extra_elements:
+            for elem in extra_elements:
+                if isinstance(elem, dict):
+                    cards[-1]["body"]["elements"].append(elem)
         if footer_text.strip():
             cards[-1]["body"]["elements"].append({
                 "tag": "markdown",
@@ -2241,6 +2430,8 @@ __all__ = [
     "build_cot_card_spec",
     "build_cot_timeline_markdown",
     "build_final_turn_card",
+    "build_refusal_action_row",
+    "build_refusal_card",
     "build_live_patch_card",
     "build_live_process_markdown",
     "build_live_progress_markdown",
@@ -2255,6 +2446,7 @@ __all__ = [
     "format_cot_card_title",
     "format_elapsed",
     "format_live_status_markdown",
+    "format_stopped_refusal_notice",
     "format_turn_footer",
     "has_markdown_formatting",
     "normalize_secret_kind",
