@@ -393,7 +393,10 @@ def format_refusal_fallback_notice(
 ) -> str:
     return tr(
         f"⚠️ 主模型 {primary} 触发上游安全拦截，本轮已临时降级到备用模型 {fallback} 完成（下轮自动恢复主模型）",
-        f"⚠️ Primary model {primary} triggered a safety classifier refusal; temporarily fell back to {fallback} for this turn only (primary resumes next turn).",
+        (
+            f"⚠️ Primary model {primary} triggered a safety classifier refusal; "
+            f"temporarily fell back to {fallback} for this turn only (primary resumes next turn)."
+        ),
         lang=lang,
         home=home,
     )

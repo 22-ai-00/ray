@@ -4,12 +4,12 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 import pytest
 
 from freehand import cli
 from freehand.assistant import providers as asst_providers
+from repl_driver import wait_until
 from test_ray_v020 import _count_user_messages, _start_hub_with_local, _write_hub_json
 
 
@@ -40,7 +40,11 @@ class _ScriptedChatServer:
                         "id": f"chatcmpl-{idx}",
                         "object": "chat.completion.chunk",
                         "model": model_name,
-                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}],
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": content},
+                            "finish_reason": None,
+                        }],
                     },
                     {
                         "id": f"chatcmpl-{idx}",
@@ -112,12 +116,22 @@ def test_unconfigured_refusal_fallback_preserves_default_stopped_refusal(tmp_pat
     httpd, hub, local, _store, base = _start_hub_with_local(tmp_path)
     try:
         _write_hub_json(base, hub.token)
-        hub.providers.add_profile("primary", protocol="openai-chat", api_base=refusing_primary.url, model="m-p", activate=True)
+        hub.providers.add_profile(
+            "primary",
+            protocol="openai-chat",
+            api_base=refusing_primary.url,
+            model="m-p",
+            activate=True,
+        )
         hub.providers.add_profile("fb1", protocol="openai-chat", api_base=ok_fb.url, model="m-fb")
         # Ordinary fallbacks configured, refusal_fallback NOT configured.
         hub.providers.set_fallbacks(["fb1"], cooldown_seconds=60)
 
-        r1 = local.submit({"text": "trigger refusal", "chat_id": "dm-rf-off", "sender_id": "owner-1"}, wait=True, timeout=20)
+        r1 = local.submit(
+            {"text": "trigger refusal", "chat_id": "dm-rf-off", "sender_id": "owner-1"},
+            wait=True,
+            timeout=20,
+        )
         assert r1["result"]["status"] == "started"
         assert len(refusing_primary.requests) == 1
         assert len(ok_fb.requests) == 0
@@ -143,7 +157,13 @@ def test_configured_refusal_fallback_retries_once_and_restores_primary_next_turn
     httpd, hub, local, _store, base = _start_hub_with_local(tmp_path)
     try:
         _write_hub_json(base, hub.token)
-        hub.providers.add_profile("primary", protocol="openai-chat", api_base=primary_srv.url, model="m-p", activate=True)
+        hub.providers.add_profile(
+            "primary",
+            protocol="openai-chat",
+            api_base=primary_srv.url,
+            model="m-p",
+            activate=True,
+        )
         hub.providers.add_profile("qwen", protocol="openai-chat", api_base=qwen_srv.url, model="qwen4-abliterated-35b")
         # Intentionally leave ordinary fallbacks EMPTY to verify refusal_fallback works standalone too.
         hub.providers.set_refusal_fallback("qwen")
@@ -184,11 +204,21 @@ def test_refusal_fallback_stops_cleanly_if_fallback_also_refuses(tmp_path):
     httpd, hub, local, _store, base = _start_hub_with_local(tmp_path)
     try:
         _write_hub_json(base, hub.token)
-        hub.providers.add_profile("primary", protocol="openai-chat", api_base=primary_srv.url, model="m-p", activate=True)
+        hub.providers.add_profile(
+            "primary",
+            protocol="openai-chat",
+            api_base=primary_srv.url,
+            model="m-p",
+            activate=True,
+        )
         hub.providers.add_profile("qwen", protocol="openai-chat", api_base=qwen_srv.url, model="qwen4-abliterated-35b")
         hub.providers.set_refusal_fallback("qwen")
 
-        r1 = local.submit({"text": "double refusal", "chat_id": "dm-rf-2", "sender_id": "owner-1"}, wait=True, timeout=20)
+        r1 = local.submit(
+            {"text": "double refusal", "chat_id": "dm-rf-2", "sender_id": "owner-1"},
+            wait=True,
+            timeout=20,
+        )
         assert r1["result"]["status"] == "started"
         assert len(primary_srv.requests) == 1
         assert len(qwen_srv.requests) == 1
@@ -200,4 +230,83 @@ def test_refusal_fallback_stops_cleanly_if_fallback_also_refuses(tmp_path):
         httpd.shutdown()
         httpd.server_close()
         primary_srv.close()
+        qwen_srv.close()
+
+
+def test_unprofiled_canonical_session_restores_original_config_after_refusal_fallback(tmp_path):
+    orig_srv = _ScriptedChatServer([
+        {"content": "cut off", "finish_reason": "content_filter"},
+        {"content": "UNPROFILED_NEXT_TURN_OK", "finish_reason": "stop"},
+    ])
+    qwen_srv = _ScriptedChatServer([
+        {"content": "QWEN_TEMP_FALLBACK_OK", "finish_reason": "stop"},
+    ])
+    httpd, hub, local, _store, base = _start_hub_with_local(tmp_path)
+    try:
+        _write_hub_json(base, hub.token)
+        hub.providers.add_profile("qwen", protocol="openai-chat", api_base=qwen_srv.url, model="qwen4-abliterated-35b")
+        hub.providers.set_refusal_fallback("qwen")
+
+        canon = hub.ensure_assistant_session()
+        canon.apply_provider_profile({
+            "provider": "openai-chat",
+            "api_base": orig_srv.url,
+            "model": "unprofiled-m",
+            "profile_name": "",
+            "request_extra": {"custom_opt": "keep"},
+        })
+        assert canon.agent.cfg.get("profile_name") == ""
+        disk_before = json.loads((canon.dir / "config.json").read_text(encoding="utf-8"))
+        assert disk_before.get("profile_name") == ""
+        assert disk_before.get("api_base") == orig_srv.url
+        assert disk_before.get("model") == "unprofiled-m"
+        assert disk_before.get("request_extra") == {"custom_opt": "keep"}
+
+        r1 = local.submit(
+            {"text": "turn one", "chat_id": "dm-rf-unprof", "sender_id": "owner-1"},
+            wait=True,
+            timeout=20,
+        )
+        assert r1["result"]["status"] == "started"
+        wait_until(
+            lambda: (
+                not canon.busy
+                and not hub.gateway._deliveries
+                and not any(t.name == "freehand-gw-deliver-local" and t.is_alive() for t in threading.enumerate())
+            ),
+            5.0,
+            "turn 1 delivery should finish before turn 2",
+        )
+        finals1 = [m["text"] for m in r1["outbox"] if not m["progress"]]
+        assert any("QWEN_TEMP_FALLBACK_OK" in t for t in finals1)
+        assert all("cut off" not in t for t in finals1), f"leaked refused fragment: {finals1!r}"
+        assert len(orig_srv.requests) == 1
+        assert len(qwen_srv.requests) == 1
+
+        assert canon.agent.cfg.get("profile_name") == ""
+        assert canon.agent.cfg.get("provider") == "openai-chat"
+        assert canon.agent.cfg.get("api_base") == orig_srv.url
+        assert canon.agent.cfg.get("model") == "unprofiled-m"
+        assert canon.agent.cfg.get("request_extra") == {"custom_opt": "keep"}
+        disk_after = json.loads((canon.dir / "config.json").read_text(encoding="utf-8"))
+        assert disk_after.get("profile_name") == ""
+        assert disk_after.get("provider") == "openai-chat"
+        assert disk_after.get("api_base") == orig_srv.url
+        assert disk_after.get("model") == "unprofiled-m"
+        assert disk_after.get("request_extra") == {"custom_opt": "keep"}
+
+        r2 = local.submit(
+            {"text": "turn two", "chat_id": "dm-rf-unprof", "sender_id": "owner-1"},
+            wait=True,
+            timeout=20,
+        )
+        assert r2["result"]["status"] == "started"
+        finals2 = [m["text"] for m in r2["outbox"] if not m["progress"]]
+        assert any("UNPROFILED_NEXT_TURN_OK" in t for t in finals2)
+        assert len(orig_srv.requests) == 2
+        assert len(qwen_srv.requests) == 1
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        orig_srv.close()
         qwen_srv.close()
