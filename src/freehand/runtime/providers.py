@@ -1697,8 +1697,21 @@ class Anthropic:
             agent._check_cancel()
             cause = f" ({exc.__cause__})" if exc.__cause__ else ""     # "Connection refused" is said only there
             raise ConnectionError(f"Anthropic API connection failed: {exc}{cause}") from None
-        except Exception:
+        except Exception as exc:
             agent._check_cancel()                 # a stream closed by cancel() surfaces as some transport error
+            # Once the SDK has returned the stream, its reads can fail without an APIConnectionError wrapper.
+            _read_errs: list[type[BaseException]] = []
+            for _mod_name in ("httpx", "httpx2"):
+                try:
+                    _m = __import__(_mod_name)
+                    for _attr in ("ReadError", "ReadTimeout", "RemoteProtocolError"):
+                        _cls = getattr(_m, _attr, None)
+                        if isinstance(_cls, type) and issubclass(_cls, BaseException):
+                            _read_errs.append(_cls)
+                except ImportError:
+                    pass
+            if _read_errs and isinstance(exc, tuple(_read_errs)):
+                raise StreamInterrupted(f"{type(exc).__name__}: {exc}") from None
             raise
         finally:
             try:
