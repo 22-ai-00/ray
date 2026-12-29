@@ -2563,7 +2563,9 @@ class FeishuAdapter(PlatformAdapter):
         last_id: str | None = None
         if effective_text:
             for idx, chunk in enumerate(chunk_markdown(effective_text, self.max_message_chars)):
-                prefer_card = False if force_text else bool(force_card or message.progress or has_markdown_formatting(chunk))
+                prefer_card = False if force_text else bool(
+                    force_card or message.progress or has_markdown_formatting(chunk)
+                )
                 chunk_reply_to = (
                     message.reply_to
                     if (message.reply_to and (idx == 0 or reply_in_thread is True))

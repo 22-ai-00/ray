@@ -18,6 +18,7 @@ from freehand.gateway.adapters.feishu import (
     parse_feishu_mention_spec,
     sanitize_feishu_at_name,
 )
+from freehand.gateway.chunking import chunk_markdown
 from freehand.gateway.manager import GatewayManager
 from freehand.gateway.security import ChannelStore
 from freehand.gateway.types import Attachment, OutboundMessage
@@ -492,7 +493,9 @@ def test_extract_and_has_inline_feishu_mentions_code_awareness():
     assert extract_inline_feishu_mentions(fenced_md) == []
 
     # Invalid / placeholder IDs are ignored even outside code.
-    assert extract_inline_feishu_mentions('Output <at user_id="ou_...">Name</at> or <at user_id="cli_app1">Bot</at>.') == []
+    assert extract_inline_feishu_mentions(
+        'Output <at user_id="ou_...">Name</at> or <at user_id="cli_app1">Bot</at>.'
+    ) == []
     assert extract_inline_feishu_mentions('Template: <at user_id="USER_ID">Name</at>') == []
 
     # Escaped backticks do NOT open a code span; escaped backslash before backtick DOES open one.
@@ -649,5 +652,68 @@ def test_feishu_adapter_inline_at_auto_downgrade_and_guards(tmp_path):
         assert bad_res["error_code"] == "invalid_request"
         assert "self-mention" in bad_res["error"]
         assert calls == []
+    finally:
+        adapter.stop()
+
+
+def test_proactive_inline_at_chunk_boundary_and_text_consistency(tmp_path):
+    tag = '<at user_id="ou_peer1">Peer</at>'
+
+    # 1. chunk_markdown never splits inline <at user_id="...">...</at> across intra-line boundaries.
+    for sample in (
+        "A" * 52 + f" {tag} trailing",
+        tag + "中" * 40,
+        "中" * 52 + tag + "中" * 10,
+    ):
+        chunks = chunk_markdown(sample, limit=60)
+        assert all(len(c) <= 60 for c in chunks)
+        assert sum(tag in c for c in chunks) == 1
+
+    # 2. GatewayManager.notify_owner detects inline <at> before chunking and keeps all chunks plain text.
+    calls: list[tuple[str, dict, dict]] = []
+
+    class _FakeChannel:
+        async def send(self, to, payload, opts=None):
+            calls.append((to, dict(payload), dict(opts or {})))
+            return SimpleNamespace(success=True, message_id=f"om_p_{len(calls)}", error=None, raw={"code": 0})
+
+    adapter = FeishuAdapter(
+        {
+            "app_id": "cli_test",
+            "app_secret": "sec_test",
+            "bot_open_id": "ou_self_primary",
+        },
+        channel=_FakeChannel(),
+    )
+    adapter.max_message_chars = 60
+    store = ChannelStore(tmp_path / "channels_proactive_at.json")
+    store.allow_owner("feishu", "ou_owner")
+    store.record_owner_dm("feishu", "oc_dm", user_id="ou_owner")
+    gw = GatewayManager(SimpleNamespace(), store=store, adapters={"feishu": adapter})
+    try:
+        # Case A: inline <at> straddling chunk boundary + later Markdown stays plain text across all chunks.
+        body_a = "A" * 52 + f" {tag} " + ("**Bold** item. " * 4)
+        res_a = gw.notify_owner(body_a, platform="feishu", chat_id="oc_grp")
+        assert res_a["delivered"] is True
+        assert len(calls) >= 3
+        assert all("text" in c[1] and "card" not in c[1] for c in calls)
+        assert sum(tag in c[1]["text"] for c in calls) == 1
+
+        # Case B: Markdown in chunk 0 + inline <at> in later chunk stays plain text across all chunks.
+        calls.clear()
+        body_b = ("**Intro** section. " * 4) + f"{tag} done"
+        res_b = gw.notify_owner(body_b, platform="feishu", chat_id="oc_grp")
+        assert res_b["delivered"] is True
+        assert len(calls) >= 2
+        assert all("text" in c[1] and "card" not in c[1] for c in calls)
+        assert sum(tag in c[1]["text"] for c in calls) == 1
+
+        # Case C: inline <at> only inside a fenced code block stays interactive card for Markdown chunks.
+        calls.clear()
+        body_c = f"**Docs**:\n\n```xml\n{tag}\n```\n\n" + ("**More** info. " * 4)
+        res_c = gw.notify_owner(body_c, platform="feishu", chat_id="oc_grp")
+        assert res_c["delivered"] is True
+        assert len(calls) >= 2
+        assert all("card" in c[1] and "text" not in c[1] for c in calls)
     finally:
         adapter.stop()
