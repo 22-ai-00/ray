@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import codecs
 import contextlib
+import copy
 import json
 import math
 import os
@@ -1028,6 +1029,19 @@ class Controller:
         )
         self._apply_provider_profile_now(overrides)
 
+    def _restore_session_config(self, prev_cfg: dict[str, Any], prev_disk_cfg: dict[str, Any] | None) -> None:
+        orig_proto = str(prev_cfg.get("provider") or "openai-responses")
+        orig_model = str(prev_cfg.get("model") or "")
+        if orig_proto != self.agent.provider.name:
+            route_settings = {k: v for k, v in prev_cfg.items() if k not in ("model", "provider")}
+            self.agent.switch_api(orig_model, orig_proto, **route_settings)
+        if prev_disk_cfg is not None:
+            session._atomic_write_json(self.dir / "config.json", prev_disk_cfg)
+        self.agent.cfg.clear()
+        self.agent.cfg.update(prev_cfg)
+        self.mine()
+        self.emit({"type": "state", "state": self.state()})
+
     @contextlib.contextmanager
     def _scoped_retry_policy(self, *, is_gateway: bool, has_next_candidate: bool) -> Iterator[None]:
         if not has_next_candidate and not is_gateway:
@@ -1707,6 +1721,13 @@ class Controller:
                 prev_profile = str(self.agent.cfg.get("profile_name") or "").strip()
                 rf_profile = self._refusal_fallback_profile(prev_profile)
                 if rf_profile:
+                    prev_cfg = copy.deepcopy(self.agent.cfg)
+                    try:
+                        prev_disk_cfg: dict[str, Any] | None = json.loads(
+                            osutil.read_text(self.dir / "config.json")
+                        )
+                    except Exception:  # noqa: BLE001
+                        prev_disk_cfg = None
                     with self.lock:
                         self._said = ""
                     try:
@@ -1721,6 +1742,14 @@ class Controller:
                         if prev_profile and prev_profile != rf_profile:
                             try:
                                 self._apply_profile_by_name(prev_profile)
+                            except Exception:  # noqa: BLE001
+                                try:
+                                    self._restore_session_config(prev_cfg, prev_disk_cfg)
+                                except Exception:  # noqa: BLE001
+                                    pass
+                        elif not prev_profile:
+                            try:
+                                self._restore_session_config(prev_cfg, prev_disk_cfg)
                             except Exception:  # noqa: BLE001
                                 pass
                     if status in ("replied", "done"):
