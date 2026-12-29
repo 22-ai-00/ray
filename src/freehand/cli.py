@@ -2061,6 +2061,8 @@ def cmd_provider(args: argparse.Namespace) -> int:
                     chain = " -> ".join(cfg["fallbacks"]) or "(none)"
                     print(f"Primary: {cfg['active'] or 'none'}")
                     print(f"Fallbacks: {chain} (cooldown={cfg['fallback_cooldown_seconds']:g}s)")
+                    if cfg.get("refusal_fallback"):
+                        print(f"Refusal fallback (per-turn): {cfg['refusal_fallback']}")
                     if fb_state and fb_state.get("degraded"):
                         print(
                             f"Degraded: active fallback={fb_state.get('active_fallback') or 'none'} "
@@ -2096,6 +2098,18 @@ def cmd_provider(args: argparse.Namespace) -> int:
                     print(json.dumps(out, indent=2, ensure_ascii=False))
                 else:
                     print("Cleared fallback model chain.")
+                return 0
+            if fb_action == "refusal":
+                target = "" if getattr(args, "clear", False) else (getattr(args, "profile", None) or "")
+                res = store.set_refusal_fallback(target)
+                out = {"ok": True, **res}
+                if as_json:
+                    print(json.dumps(out, indent=2, ensure_ascii=False))
+                else:
+                    if res["refusal_fallback"]:
+                        print(f"Refusal fallback set (per-turn): {res['refusal_fallback']}.")
+                    else:
+                        print("Cleared refusal fallback (default stopped_refusal behavior).")
                 return 0
             print(f"Unknown fallback action {fb_action!r}", file=sys.stderr)
             return 2
@@ -5663,6 +5677,12 @@ def main(argv: list[str] | None = None) -> int:
     fb_set.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     fb_clr = fb_sub.add_parser("clear", help=t("清空备用降级模型链", "clear fallback model chain"))
     fb_clr.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    fb_rf = fb_sub.add_parser("refusal", help=t("设置或清空触发安全分类器拦截时的单轮临时备用模型",
+                                                "set or clear optional per-turn fallback profile on stopped_refusal"))
+    fb_rf.add_argument("profile", nargs="?", default=None)
+    fb_rf.add_argument("--clear", action="store_true", help=t("清空拒答降级配置，恢复默认直接停止",
+                                                              "clear refusal_fallback and restore default stop"))
+    fb_rf.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p = _add_sub("auth", "管理订阅 CLI 与 API Key 交互式认证",
                  "manage interactive subscription CLI and API-key authentication")
     p.set_defaults(func=cmd_auth)
