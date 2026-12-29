@@ -26,7 +26,7 @@ from freehand.gateway import commands, triage
 from freehand.gateway.adapters.dingtalk import DingTalkAdapter
 from freehand.gateway.adapters.discord import DiscordAdapter
 from freehand.gateway.adapters.email import EmailAdapter
-from freehand.gateway.adapters.feishu import FeishuAdapter
+from freehand.gateway.adapters.feishu import FeishuAdapter, has_inline_feishu_mentions
 from freehand.gateway.adapters.local import LocalAdapter
 from freehand.gateway.adapters.slack import SlackAdapter
 from freehand.gateway.adapters.telegram import TelegramAdapter
@@ -3433,7 +3433,9 @@ class GatewayManager:
             return False
         attachments = _extract_controller_images(controller, text)
         base_meta: dict[str, Any] = {}
-        if as_text or mentions:
+        if as_text or mentions or (
+            isinstance(adapter, FeishuAdapter) and has_inline_feishu_mentions(body)
+        ):
             base_meta["msg_type"] = "text"
         if reply_in_thread is not None:
             base_meta["reply_in_thread"] = bool(reply_in_thread)

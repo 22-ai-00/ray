@@ -6,6 +6,10 @@ import re
 _FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _SEP_CELL_RE = re.compile(r"^:?-{1,}:?$")
 _HEADING_BREAK_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:\s|$)")
+_AT_TAG_RE = re.compile(
+    r'<at\s+[^>]*\buser_id\s*=\s*["\'][^"\']+["\'][^>]*>.*?</at>',
+    re.IGNORECASE,
+)
 
 
 def _update_fence(line: str, state: tuple[str, int, str] | None) -> tuple[str, int, str] | None:
@@ -107,6 +111,30 @@ def detect_table_end(lines: list[str], start: int) -> tuple[list[str], list[str]
     return (header, aligns, end)
 
 
+def _adjust_cut_for_at_tags(remaining: str, cut: int, limit: int) -> int:
+    """Keep inline `<at user_id="...">...</at>` tags intact across intra-line splits."""
+    if "<at" not in remaining.lower():
+        return cut
+    spans = [(m.start(), m.end()) for m in _AT_TAG_RE.finditer(remaining)]
+    if not spans:
+        return cut
+    for start, end in spans:
+        if start < cut < end:
+            if end <= limit:
+                # Tag fits in this chunk; only the last space fell inside it (e.g. CJK prose after </at>).
+                cut = limit
+                for s2, e2 in spans:
+                    if s2 < cut < e2:
+                        cut = s2 - 1 if (s2 > 0 and remaining[s2 - 1] == " ") else s2
+                        break
+            elif start > 0:
+                cut = start - 1 if remaining[start - 1] == " " else start
+            else:
+                cut = limit
+            break
+    return cut if cut > 0 else limit
+
+
 def _split_oversized(line: str, limit: int) -> list[str]:
     parts: list[str] = []
     remaining = line
@@ -114,6 +142,7 @@ def _split_oversized(line: str, limit: int) -> list[str]:
         cut = remaining.rfind(" ", 0, limit + 1)
         if cut <= 0:
             cut = limit
+        cut = _adjust_cut_for_at_tags(remaining, cut, limit)
         piece = remaining[:cut]
         parts.append(piece)
         remaining = remaining[cut:].lstrip(" ") if cut < len(remaining) and remaining[cut] == " " else remaining[cut:]
