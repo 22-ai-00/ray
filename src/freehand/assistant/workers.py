@@ -160,10 +160,8 @@ def load_worker_auto_commit(home_root: Path | None = None) -> bool:
     return enabled
 
 
-def _format_ts(ts: float | None) -> str:
-    if ts is None:
-        return ""
-    return _dt.datetime.fromtimestamp(float(ts), tz=_dt.timezone.utc).replace(microsecond=0).isoformat()
+def _format_ts(ts: Any) -> str:
+    return assistant_home.format_timestamp_iso(ts)
 
 
 def _clip_summary(text: str, limit: int = SUMMARY_MAX_CHARS) -> str:

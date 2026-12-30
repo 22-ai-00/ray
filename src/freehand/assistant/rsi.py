@@ -139,10 +139,8 @@ def _git(repo: Path, *args: str, check: bool = True, timeout: float = 30.0) -> s
     )
 
 
-def _format_ts(ts: float | None) -> str:
-    if ts is None:
-        return ""
-    return _dt.datetime.fromtimestamp(float(ts), tz=_dt.timezone.utc).replace(microsecond=0).isoformat()
+def _format_ts(ts: Any) -> str:
+    return assistant_home.format_timestamp_iso(ts)
 
 
 def _resolve_db_path(db_path: Path | None) -> Path:
