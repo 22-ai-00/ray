@@ -3367,6 +3367,8 @@ class GatewayManager:
             isinstance(adapter, FeishuAdapter) and has_inline_feishu_mentions(body)
         ):
             base_meta["msg_type"] = "text"
+        elif isinstance(adapter, FeishuAdapter):
+            base_meta["msg_type"] = "interactive"
         if reply_in_thread is not None:
             base_meta["reply_in_thread"] = bool(reply_in_thread)
         if allow_self_mention:
