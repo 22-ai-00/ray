@@ -732,7 +732,15 @@ def _systemd_env_line(key: str, val: str) -> str | None:
 
 def _default_runner(cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=15.0, check=False)
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
         return int(proc.returncode), proc.stdout or "", proc.stderr or ""
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, "", str(exc)
@@ -942,6 +950,30 @@ def service_file_path(platform: str = "auto", *, label: str = "", scope: str = "
     return Path.home() / ".config" / "systemd" / "user" / unit_name
 
 
+_PENDING_ADAPTER_STATES = frozenset({"starting", "connecting", "initializing", "pending"})
+
+
+def _adapters_settled(status: dict[str, Any]) -> bool:
+    """Return True when gateway adapters are no longer mid-startup."""
+    gw = status.get("gateway")
+    if not isinstance(gw, dict):
+        return True
+    summary = gw.get("summary")
+    if not isinstance(summary, dict):
+        return True
+    total = int(summary.get("total") or 0)
+    connected = int(summary.get("connected") or 0)
+    if total <= 0 or connected >= total:
+        return True
+    adapters = summary.get("adapters") if isinstance(summary.get("adapters"), list) else gw.get("adapters")
+    if isinstance(adapters, list) and adapters:
+        return not any(
+            isinstance(item, dict) and str(item.get("state") or "").strip().lower() in _PENDING_ADAPTER_STATES
+            for item in adapters
+        )
+    return False
+
+
 def _poll_daemon_running(
     wait_s: float,
     status_fn: Callable[[], dict[str, Any]] | None = None,
@@ -959,7 +991,7 @@ def _poll_daemon_running(
             last = raw if isinstance(raw, dict) else {}
         except Exception:  # noqa: BLE001
             last = {}
-        if last.get("running"):
+        if last.get("running") and _adapters_settled(last):
             return _redact_status(last)
         if time.monotonic() >= deadline:
             return _redact_status(last)
@@ -1293,15 +1325,25 @@ def install_service(
                 if rc3 == 0:
                     started = True
                     linger_user = str(user).strip() if user is not None else getpass.getuser()
-                    linger_cmd = ["loginctl", "enable-linger", linger_user]
-                    commands.append(linger_cmd)
-                    lrc, lout, lerr = _invoke_runner(runner, linger_cmd, env=sub_env)
-                    if lrc == 0:
+                    linger_check_cmd = ["loginctl", "show-user", linger_user, "-p", "Linger"]
+                    commands.append(linger_check_cmd)
+                    crc, cout, _cerr = _invoke_runner(runner, linger_check_cmd, env=sub_env)
+                    already_lingering = crc == 0 and any(
+                        line.strip().lower() in ("linger=yes", "yes")
+                        for line in (cout or "").splitlines()
+                    )
+                    if already_lingering:
                         result["linger_enabled"] = True
                     else:
-                        result["linger_enabled"] = False
-                        result["linger_error"] = (lerr or lout or f"exit {lrc}").strip()
-                        result["linger_tip"] = f"sudo loginctl enable-linger {shlex.quote(linger_user)}"
+                        linger_cmd = ["loginctl", "--no-ask-password", "enable-linger", linger_user]
+                        commands.append(linger_cmd)
+                        lrc, lout, lerr = _invoke_runner(runner, linger_cmd, env=sub_env)
+                        if lrc == 0:
+                            result["linger_enabled"] = True
+                        else:
+                            result["linger_enabled"] = False
+                            result["linger_error"] = (lerr or lout or f"exit {lrc}").strip()
+                            result["linger_tip"] = f"sudo loginctl enable-linger {shlex.quote(linger_user)}"
                 else:
                     err_msg = (err3 or out3 or f"restart exit {rc3}").strip()
                     if _is_systemd_unavailable_error(err_msg):

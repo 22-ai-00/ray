@@ -328,7 +328,8 @@ def test_service_config_sanitizes_path_prebootstraps_and_activates(tmp_path, mon
         ["systemctl", "--user", "daemon-reload"],
         ["systemctl", "--user", "enable", "ray-test.service"],
         ["systemctl", "--user", "restart", "ray-test.service"],
-        ["loginctl", "enable-linger", cur_user],
+        ["loginctl", "show-user", cur_user, "-p", "Linger"],
+        ["loginctl", "--no-ask-password", "enable-linger", cur_user],
     ]
     lin_un_calls: list[list[str]] = []
     lin_un = gw_service.uninstall_service(
@@ -743,7 +744,8 @@ def test_linux_systemd_user_system_and_container_fallback(tmp_path, monkeypatch,
         ["systemctl", "--user", "daemon-reload"],
         ["systemctl", "--user", "enable", "freehand-gateway.service"],
         ["systemctl", "--user", "restart", "freehand-gateway.service"],
-        ["loginctl", "enable-linger", getpass.getuser()],
+        ["loginctl", "show-user", getpass.getuser(), "-p", "Linger"],
+        ["loginctl", "--no-ask-password", "enable-linger", getpass.getuser()],
     ]
 
     un_u_calls: list[tuple[list[str], dict[str, str] | None]] = []
@@ -945,3 +947,136 @@ def test_headless_linux_auto_no_browser_auth_and_model(tmp_path, monkeypatch):
         runner_fn=fake_run,
     )["ok"] is True
     assert ran[-1][1:] == ["login"]
+
+
+def test_linux_linger_already_enabled_skips_enable_linger(tmp_path, monkeypatch):
+    """When `loginctl show-user -p Linger` reports Linger=yes, skip `enable-linger` and emit no tip."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr("pathlib.Path.home", lambda: fake_home)
+    monkeypatch.setattr(gw_service, "_effective_uid", lambda: 1000)
+
+    calls: list[list[str]] = []
+
+    def runner(cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, str, str]:
+        calls.append(cmd)
+        if cmd[:2] == ["loginctl", "show-user"]:
+            return 0, "Linger=yes\n", ""
+        if cmd[0] == "loginctl":
+            return 1, "", "Access denied"
+        return 0, "", ""
+
+    cur_user = getpass.getuser()
+    res = gw_service.install_service(
+        "linux",
+        label="ray-linger-ok",
+        port=18912,
+        scope="user",
+        runner=runner,
+        status_fn=lambda: {"running": True, "pid": 4242, "url": "http://127.0.0.1:18912"},
+        wait_s=0.2,
+    )
+    assert res["started"] is True and res["running"] is True
+    assert res["linger_enabled"] is True
+    assert "linger_tip" not in res
+    assert "linger_error" not in res
+    assert calls == [
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", "ray-linger-ok.service"],
+        ["systemctl", "--user", "restart", "ray-linger-ok.service"],
+        ["loginctl", "show-user", cur_user, "-p", "Linger"],
+    ]
+
+
+def test_default_runner_uses_devnull_stdin(monkeypatch):
+    """Service helper subprocesses must detach stdin so polkit/pkttyagent never leaks to the user's TTY."""
+    seen: dict[str, object] = {}
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "ok"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return _FakeProc()
+
+    monkeypatch.setattr(gw_service.subprocess, "run", fake_run)
+    rc, out, err = gw_service._default_runner(["loginctl", "--no-ask-password", "enable-linger", "alice"])
+    assert (rc, out, err) == (0, "ok", "")
+    assert seen["kwargs"]["stdin"] is gw_service.subprocess.DEVNULL
+    assert seen["kwargs"]["capture_output"] is True
+
+
+def test_poll_daemon_running_waits_for_connecting_adapters(monkeypatch):
+    """_poll_daemon_running waits briefly while an adapter is still connecting, then returns settled status."""
+    monkeypatch.setattr(gw_service.time, "sleep", lambda _s: None)
+    polls = [
+        {
+            "running": True,
+            "pid": 1001,
+            "url": "http://127.0.0.1:18790",
+            "gateway": {
+                "summary": {
+                    "connected": 1,
+                    "total": 2,
+                    "adapters": [
+                        {"platform": "local", "state": "connected"},
+                        {"platform": "feishu", "state": "connecting"},
+                    ],
+                }
+            },
+        },
+        {
+            "running": True,
+            "pid": 1001,
+            "url": "http://127.0.0.1:18790",
+            "gateway": {
+                "summary": {
+                    "connected": 2,
+                    "total": 2,
+                    "adapters": [
+                        {"platform": "local", "state": "connected"},
+                        {"platform": "feishu", "state": "connected"},
+                    ],
+                }
+            },
+        },
+    ]
+    idx = {"n": 0}
+
+    def status_fn():
+        i = min(idx["n"], len(polls) - 1)
+        idx["n"] += 1
+        return polls[i]
+
+    st = gw_service._poll_daemon_running(2.0, status_fn=status_fn)
+    assert idx["n"] == 2
+    assert st["gateway"]["summary"]["connected"] == 2
+
+    # Errored adapters are already settled and must not burn wait_s.
+    err_calls = {"n": 0}
+
+    def errored_status_fn():
+        err_calls["n"] += 1
+        return {
+            "running": True,
+            "pid": 1002,
+            "url": "http://127.0.0.1:18790",
+            "gateway": {
+                "summary": {
+                    "connected": 1,
+                    "total": 2,
+                    "adapters": [
+                        {"platform": "local", "state": "connected"},
+                        {"platform": "feishu", "state": "error"},
+                    ],
+                }
+            },
+        }
+
+    st_err = gw_service._poll_daemon_running(2.0, status_fn=errored_status_fn)
+    assert err_calls["n"] == 1
+    assert st_err["gateway"]["summary"]["connected"] == 1
