@@ -2544,6 +2544,12 @@ class FeishuAdapter(PlatformAdapter):
             not force_text
             and str(meta.get("msg_type") or "").strip().lower() == "interactive"
         )
+        subject = str(meta.get("subject") or "").strip()
+        if not force_text and subject:
+            force_card = True
+            bold_subject = f"**{subject}**"
+            if not effective_text.lstrip().startswith((subject, bold_subject)):
+                effective_text = f"{bold_subject}\n\n{effective_text}"
         upload_cache: dict[bytes, str | None] = {}
         delivered_image_keys: set[str] = set()
 

@@ -38,6 +38,8 @@ from freehand.gateway.adapters.feishu import (
     protect_markdown_urls,
 )
 from freehand.gateway.chunking import chunk_markdown
+from freehand.gateway.manager import GatewayManager
+from freehand.gateway.security import ChannelStore
 from freehand.gateway.types import Attachment, OutboundMessage
 
 _PNG_1X1 = base64.b64decode(
@@ -104,6 +106,59 @@ def _make_fake_channel(
             return f"img_v3_{digest}"
 
     return _FakeChannel(), sent, uploads
+
+
+@pytest.mark.parametrize(
+    ("options", "expected_type", "expected_content"),
+    [
+        ({}, "interactive", "Job finished."),
+        ({"subject": " 标题 "}, "interactive", "**标题**\n\nJob finished."),
+        ({"subject": "标题", "as_text": True}, "text", "Job finished."),
+        (
+            {"subject": "标题", "mentions": ["ou_peer:Peer"]},
+            "text",
+            '<at user_id="ou_peer">Peer</at> Job finished.',
+        ),
+    ],
+    ids=["default-card", "bold-subject", "as-text", "mention"],
+)
+def test_feishu_notify_owner_message_type(tmp_path, options, expected_type, expected_content):
+    channel, sent, _ = _make_fake_channel()
+    adapter = FeishuAdapter({"app_id": "test_id", "app_secret": "test_secret"}, channel=channel)
+    store = ChannelStore(tmp_path / "channels.json")
+    store.allow_owner("feishu", "ou_owner")
+    store.record_owner_dm("feishu", "oc_owner", user_id="ou_owner")
+    gateway = GatewayManager(SimpleNamespace(), store=store, adapters={"feishu": adapter})
+    try:
+        assert gateway.notify_owner("Job finished.", platform="feishu", **options)["delivered"] is True
+    finally:
+        adapter.stop()
+    assert len(sent) == 1
+    _, msg_type, content, _ = sent[0]
+    assert msg_type == expected_type
+    if expected_type == "interactive":
+        assert content["body"]["elements"] == [{"tag": "markdown", "content": expected_content}]
+    else:
+        assert content == {"text": expected_content}
+
+
+@pytest.mark.parametrize("prefix", ["", "标题", "**标题**"], ids=["missing", "plain", "bold"])
+def test_feishu_send_subject_before_chunking(prefix):
+    channel, sent, _ = _make_fake_channel()
+    adapter = FeishuAdapter({"app_id": "test_id", "app_secret": "test_secret"}, channel=channel)
+    adapter.max_message_chars = 40
+    body = "\n".join(["Job finished without errors."] * 3)
+    if prefix:
+        body = f"{prefix}\n\n{body}"
+    try:
+        assert adapter.send(OutboundMessage(chat_id="oc_owner", text=body, metadata={"subject": "标题"}))
+    finally:
+        adapter.stop()
+    assert len(sent) >= 2
+    assert all(msg_type == "interactive" for _, msg_type, _, _ in sent)
+    chunks = [card["body"]["elements"][0]["content"] for _, _, card, _ in sent]
+    assert chunks[0].startswith(prefix or "**标题**")
+    assert sum(chunk.count("标题") for chunk in chunks) == 1
 
 
 def test_screenshot_like_table_uploads_dedups_and_avoids_plain_fallback(tmp_path):
