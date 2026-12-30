@@ -1489,3 +1489,92 @@ def test_schedule_legacy_db_migration_adds_profile_column(tmp_path):
     assert rec["profile"] is None
     cols = {r[1] for r in sqlite3.connect(str(db_path)).execute("PRAGMA table_info(schedules)").fetchall()}
     assert "profile" in cols
+
+
+def test_format_ts_accepts_iso_strings_and_warns_without_crashing(caplog):
+    import logging
+    from freehand.assistant import budget as budget_mod
+    from freehand.assistant import ideas as ideas_mod
+    from freehand.assistant import rsi as rsi_mod
+    from freehand.assistant import workers as workers_mod
+
+    assert sched_mod._format_ts(None) == ""
+    assert sched_mod._format_ts("") == ""
+    assert sched_mod._format_ts("   ") == ""
+    assert sched_mod._format_ts(1798653516.75) == "2026-12-30T17:58:36+00:00"
+    assert sched_mod._format_ts("1798653516") == "2026-12-30T17:58:36+00:00"
+
+    with caplog.at_level(logging.WARNING, logger="freehand.assistant.home"):
+        assert sched_mod._format_ts("2026-12-30T17:58:36Z") == "2026-12-30T17:58:36+00:00"
+        assert sched_mod._format_ts("2026-12-31T01:58:36.999+08:00") == "2026-12-30T17:58:36+00:00"
+        assert sched_mod._format_ts("2026-12-30 17:58:36") == "2026-12-30T17:58:36+00:00"
+        assert sched_mod._format_ts("not-a-timestamp") == ""
+        assert sched_mod._format_ts(True) == ""
+        assert sched_mod._format_ts(float("nan")) == ""
+        assert sched_mod._format_ts(1e30) == ""
+
+    messages = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert any("ISO timestamp" in m for m in messages)
+    assert any("unparseable timestamp" in m for m in messages)
+
+    # All assistant SQLite stores feeding /api/gateway/status share ISO fallback.
+    for mod in (budget_mod, workers_mod, ideas_mod, rsi_mod):
+        assert mod._format_ts("2026-12-30T17:58:36Z") == "2026-12-30T17:58:36+00:00"
+        assert mod._format_ts("corrupt-ts") == ""
+
+
+def test_schedules_sqlite_iso_string_timestamps_do_not_break_status_or_prefilter(tmp_path, monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setenv("FREEHAND_ASSISTANT_HOME", str(tmp_path))
+    db_path = tmp_path / "schedules.sqlite"
+    sm = sched_mod.SchedulerManager(hub=None, db_path=db_path)
+    created = sm.add_schedule(
+        name="idle-explore",
+        kind="heartbeat",
+        interval_s=1800,
+        prompt="check",
+        target="worker",
+    )
+    sched_id = created["id"]
+
+    # Simulate legacy/manual SQLite edits writing ISO-8601 strings into REAL timestamp columns.
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        UPDATE schedules
+        SET created_at = ?, updated_at = ?, last_run_at = ?
+        WHERE id = ?
+        """,
+        (
+            "2026-12-30T08:00:00+00:00",
+            "2026-12-30T17:58:36Z",
+            "2026-12-30T17:50:00+00:00",
+            sched_id,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    with caplog.at_level(logging.WARNING, logger="freehand.assistant.home"):
+        items = sched_mod.readonly_list(db_path)
+        summary = sched_mod.readonly_summary(db_path, limit=8)
+        info = assistant_home.assistant_info(hub=None)
+
+    assert len(items) == 1
+    assert items[0]["created_iso"] == "2026-12-30T08:00:00+00:00"
+    assert items[0]["updated_iso"] == "2026-12-30T17:58:36+00:00"
+    assert items[0]["last_run_iso"] == "2026-12-30T17:50:00+00:00"
+    assert summary["total"] == 1
+    assert summary["recent"][0]["updated_iso"] == "2026-12-30T17:58:36+00:00"
+    assert info["schedules"]["total"] == 1
+    assert info["schedules"]["recent"][0]["updated_iso"] == "2026-12-30T17:58:36+00:00"
+    assert any(rec.levelno >= logging.WARNING for rec in caplog.records)
+
+    # Ensure idle_explore_prefilter cooldown math also tolerates ISO last_run_at.
+    (tmp_path / "assistant.json").write_text(json.dumps({"nudge_cooldown_factor": 2.0}), encoding="utf-8")
+    rc = sched_mod.check_idle_explore(
+        home_root=tmp_path,
+        now_ts=assistant_home.coerce_timestamp("2026-12-30T17:55:00+00:00"),
+    )
+    assert rc == 1

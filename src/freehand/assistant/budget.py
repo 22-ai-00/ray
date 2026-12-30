@@ -212,10 +212,8 @@ def _day_key(ts: float | None = None) -> str:
     return _dt.datetime.fromtimestamp(value).date().isoformat()
 
 
-def _format_ts(ts: float | None) -> str:
-    if ts is None:
-        return ""
-    return _dt.datetime.fromtimestamp(float(ts), tz=_dt.timezone.utc).replace(microsecond=0).isoformat()
+def _format_ts(ts: Any) -> str:
+    return assistant_home.format_timestamp_iso(ts)
 
 
 def load_budget_config(home_root: Path | None = None) -> BudgetConfig:

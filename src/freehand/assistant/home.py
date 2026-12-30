@@ -9,6 +9,7 @@ import contextlib
 import datetime as _dt
 import fnmatch
 import json
+import logging
 import math
 import os
 import platform
@@ -26,6 +27,8 @@ from typing import Any
 
 from freehand import session
 from freehand.runtime import osutil
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ASSISTANT_NAME = "Ray"
 CANONICAL_TITLE = f"主生命流 · {DEFAULT_ASSISTANT_NAME}"
@@ -619,6 +622,98 @@ _FORBIDDEN_FILE_PATTERNS = (
 _GIT_STRIP_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
 _LOCK = threading.RLock()
 _PRIVATE_HOMES: set[str] = set()
+
+
+def coerce_timestamp(ts: Any) -> float | None:
+    """Coerce a Unix epoch number or ISO-8601 string into UTC epoch seconds, or None."""
+    if ts is None:
+        return None
+    if isinstance(ts, bool):
+        logger.warning("Ignoring boolean timestamp value %r", ts)
+        return None
+    if isinstance(ts, (int, float)):
+        val = float(ts)
+        if math.isfinite(val):
+            return val
+        logger.warning("Ignoring non-finite timestamp value %r", ts)
+        return None
+    if isinstance(ts, str):
+        text = ts.strip()
+        if not text:
+            return None
+        try:
+            val = float(text)
+        except ValueError:
+            val = None
+        if val is not None:
+            if math.isfinite(val):
+                return val
+            logger.warning("Ignoring non-finite timestamp string %r", ts)
+            return None
+        iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        try:
+            dt = _dt.datetime.fromisoformat(iso)
+        except ValueError:
+            logger.warning("Ignoring unparseable timestamp string %r", ts)
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        else:
+            dt = dt.astimezone(_dt.timezone.utc)
+        logger.warning("Coerced ISO-8601 timestamp string %r to Unix epoch float", ts)
+        return dt.timestamp()
+    logger.warning("Ignoring unsupported timestamp value %r (%s)", ts, type(ts).__name__)
+    return None
+
+
+def format_timestamp_iso(ts: Any) -> str:
+    """Format a Unix epoch number or ISO-8601 string as UTC ISO-8601 without raising."""
+    if ts is None:
+        return ""
+    if isinstance(ts, bool):
+        logger.warning("Ignoring boolean timestamp value %r", ts)
+        return ""
+    if isinstance(ts, (int, float)):
+        val = float(ts)
+        if not math.isfinite(val):
+            logger.warning("Ignoring non-finite timestamp value %r", ts)
+            return ""
+        try:
+            return _dt.datetime.fromtimestamp(val, tz=_dt.timezone.utc).replace(microsecond=0).isoformat()
+        except (OverflowError, OSError, ValueError):
+            logger.warning("Ignoring out-of-range timestamp value %r", ts)
+            return ""
+    if isinstance(ts, str):
+        text = ts.strip()
+        if not text:
+            return ""
+        try:
+            val = float(text)
+        except ValueError:
+            val = None
+        if val is not None:
+            if not math.isfinite(val):
+                logger.warning("Ignoring non-finite timestamp string %r", ts)
+                return ""
+            try:
+                return _dt.datetime.fromtimestamp(val, tz=_dt.timezone.utc).replace(microsecond=0).isoformat()
+            except (OverflowError, OSError, ValueError):
+                logger.warning("Ignoring out-of-range timestamp string %r", ts)
+                return ""
+        iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        try:
+            dt = _dt.datetime.fromisoformat(iso)
+        except ValueError:
+            logger.warning("Ignoring unparseable timestamp string %r", ts)
+            return ""
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        else:
+            dt = dt.astimezone(_dt.timezone.utc)
+        logger.warning("Coerced non-numeric ISO timestamp string %r in format_timestamp_iso()", ts)
+        return dt.replace(microsecond=0).isoformat()
+    logger.warning("Ignoring unsupported timestamp value %r (%s)", ts, type(ts).__name__)
+    return ""
 
 
 def _resolve_home_path() -> Path:

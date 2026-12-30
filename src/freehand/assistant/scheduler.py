@@ -422,10 +422,8 @@ def _decode_watch_state(raw: str) -> tuple[str, dict[str, str]]:
     return str(data.get("digest") or ""), {str(k): str(v) for k, v in files.items()}
 
 
-def _format_ts(ts: float | None) -> str:
-    if ts is None:
-        return ""
-    return _dt.datetime.fromtimestamp(float(ts), tz=_dt.timezone.utc).replace(microsecond=0).isoformat()
+def _format_ts(ts: Any) -> str:
+    return assistant_home.format_timestamp_iso(ts)
 
 
 def _clip(text: str, limit: int = 1200) -> str:
@@ -899,7 +897,8 @@ def check_idle_explore(home_root: Path | None = None, *, now_ts: float | None = 
         scheds = readonly_list(root / "schedules.sqlite")
         for s in scheds:
             if s.get("name") == "idle-explore" and s.get("last_run_at"):
-                if (now - float(s["last_run_at"])) < (1800.0 * factor):
+                last_run = assistant_home.coerce_timestamp(s["last_run_at"])
+                if last_run is not None and (now - last_run) < (1800.0 * factor):
                     return 1
                 break
     bud = budget_mod.readonly_status(root / "budget.sqlite", now_ts=now)
@@ -1072,7 +1071,8 @@ class SchedulerManager:
                 error = "Worker interrupted by daemon restart."
             now = time.time()
             raw_fin = worker_rec.get("finished_at")
-            finished_at = float(raw_fin) if raw_fin is not None else now
+            parsed_fin = assistant_home.coerce_timestamp(raw_fin)
+            finished_at = parsed_fin if parsed_fin is not None else now
 
             cost_usd, cost_known, turns = (0.0, True, 0)
             if w_sid:
@@ -1226,7 +1226,8 @@ class SchedulerManager:
                     wid = str(row["worker_id"] or "")
                     w_sid = str(row["session_id"] or "")
                     budget_run_id = str(row["budget_run_id"] or "")
-                    started_at = float(row["started_at"] or now)
+                    parsed_start = assistant_home.coerce_timestamp(row["started_at"])
+                    started_at = parsed_start if parsed_start is not None else now
                     row_rowid = int(row["_rowid"])
 
                     wrec = worker_rows.get(wid) if wid else None
@@ -1250,7 +1251,8 @@ class SchedulerManager:
                         error = str(wrec.get("error") or "")
                         if new_status == "interrupted" and not error:
                             error = "Worker interrupted by daemon restart."
-                        finished_at = float(wrec["finished_at"]) if wrec.get("finished_at") is not None else now
+                        parsed_wfin = assistant_home.coerce_timestamp(wrec.get("finished_at"))
+                        finished_at = parsed_wfin if parsed_wfin is not None else now
                     else:
                         new_status = "interrupted"
                         summary = str(row["summary"] or "")
