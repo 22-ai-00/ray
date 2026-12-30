@@ -257,35 +257,45 @@ class ChannelStore:
             rows.sort(key=lambda r: float(r.get("created_at") or 0), reverse=True)
             return rows
 
+    @staticmethod
+    def _parse_id_set(raw: Any) -> set[str]:
+        if isinstance(raw, str):
+            return {p.strip() for p in raw.split(",") if p.strip()}
+        if isinstance(raw, (list, tuple, set, frozenset)):
+            return {str(p).strip() for p in raw if p is not None and str(p).strip()}
+        return set()
+
     def authorize(self, msg: InboundMessage) -> AuthDecision:
         """Enforce default-deny DM pairing and silent non-owner group isolation.
 
         Peer bots explicitly allowlisted via adapter config ``peer_bot_open_ids``
         are permitted in group chats only when they explicitly @-mention this bot.
+        Non-owner human members in group chats explicitly allowlisted via adapter
+        config ``allowed_mention_group_ids`` are permitted only when they
+        explicitly @-mention this bot.
         Bot DMs and unmentioned group chatter remain denied.
         """
         if self.is_owner(msg.platform, msg.sender_id):
             return AuthDecision(allowed=True, reason="owner_dm" if msg.is_dm else "owner_group")
         if not msg.is_dm:
-            if getattr(msg, "is_bot", False) and getattr(msg, "mentioned_bot", False):
-                cfg = self.adapter_config(msg.platform) or {}
-                raw_peers = cfg.get("peer_bot_open_ids")
-                peers: set[str] = set()
-                if isinstance(raw_peers, str):
-                    peers = {p.strip() for p in raw_peers.split(",") if p.strip()}
-                elif isinstance(raw_peers, (list, tuple, set, frozenset)):
-                    peers = {str(p).strip() for p in raw_peers if str(p or "").strip()}
-                self_ids: set[str] = set()
-                bot_oid = str(cfg.get("bot_open_id") or "").strip()
-                if bot_oid:
-                    self_ids.add(bot_oid)
-                raw_self = cfg.get("self_open_ids")
-                if isinstance(raw_self, str):
-                    self_ids.update(p.strip() for p in raw_self.split(",") if p.strip())
-                elif isinstance(raw_self, (list, tuple, set, frozenset)):
-                    self_ids.update(str(p).strip() for p in raw_self if str(p or "").strip())
-                if peers and msg.sender_id in peers and msg.sender_id not in self_ids:
-                    return AuthDecision(allowed=True, reason="peer_bot_group_mention")
+            if getattr(msg, "is_bot", False):
+                if getattr(msg, "mentioned_bot", False):
+                    cfg = self.adapter_config(msg.platform) or {}
+                    peers = self._parse_id_set(cfg.get("peer_bot_open_ids"))
+                    self_ids = self._parse_id_set(cfg.get("self_open_ids"))
+                    bot_oid = str(cfg.get("bot_open_id") or "").strip()
+                    if bot_oid:
+                        self_ids.add(bot_oid)
+                    if peers and msg.sender_id in peers and msg.sender_id not in self_ids:
+                        return AuthDecision(allowed=True, reason="peer_bot_group_mention")
+                return AuthDecision(allowed=False, reason="group_non_owner_ignored", reply_text=None)
+            if getattr(msg, "mentioned_bot", False):
+                chat_id = str(msg.chat_id or "").strip()
+                if chat_id:
+                    cfg = self.adapter_config(msg.platform) or {}
+                    allowed_groups = self._parse_id_set(cfg.get("allowed_mention_group_ids"))
+                    if chat_id in allowed_groups:
+                        return AuthDecision(allowed=True, reason="group_member_mention")
             return AuthDecision(allowed=False, reason="group_non_owner_ignored", reply_text=None)
         if getattr(msg, "is_bot", False):
             return AuthDecision(allowed=False, reason="bot_dm_ignored", reply_text=None)

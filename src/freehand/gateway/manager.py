@@ -1548,14 +1548,29 @@ class GatewayManager:
         return f"[Peer bot @mention | {who}]"
 
     @staticmethod
-    def _frame_inbound_text(msg: InboundMessage, text: str) -> str:
+    def _group_member_prefix(msg: InboundMessage) -> str:
+        if getattr(msg, "is_bot", False):
+            return ""
+        who = (msg.sender_name or "").strip() or (msg.sender_id or "").strip() or "member"
+        return f"[Group member @mention | {who}]"
+
+    @staticmethod
+    def _frame_inbound_text(
+        msg: InboundMessage,
+        text: str,
+        *,
+        is_group_member: bool = False,
+    ) -> str:
         """Tag Feishu turns lightweightly without mutating the stable system prompt."""
-        bot_prefix = GatewayManager._peer_bot_prefix(msg)
+        sender_prefix = (
+            GatewayManager._peer_bot_prefix(msg)
+            or (GatewayManager._group_member_prefix(msg) if is_group_member else "")
+        )
         if msg.platform == "feishu":
-            prefix = f"{FEISHU_INBOUND_TAG}\n{bot_prefix}" if bot_prefix else FEISHU_INBOUND_TAG
+            prefix = f"{FEISHU_INBOUND_TAG}\n{sender_prefix}" if sender_prefix else FEISHU_INBOUND_TAG
             return f"{prefix}\n{text}" if text else prefix
-        if bot_prefix:
-            return f"{bot_prefix}\n{text}" if text else bot_prefix
+        if sender_prefix:
+            return f"{sender_prefix}\n{text}" if text else sender_prefix
         return text
 
     @staticmethod
@@ -2023,7 +2038,11 @@ class GatewayManager:
                 "async": False,
             }
 
-        if getattr(msg, "is_bot", False):
+        is_peer_bot = bool(getattr(msg, "is_bot", False))
+        is_group_member = decision.reason == "group_member_mention"
+        is_non_owner = is_peer_bot or is_group_member or not self.store.is_owner(msg.platform, msg.sender_id)
+
+        if is_peer_bot:
             # Peer-bot @mentions are only allowed to trigger normal turns, never slash commands.
             if str(msg.text or "").lstrip().startswith("/"):
                 return {"status": "ignored", "reason": "peer_bot_command_ignored", "async": False}
@@ -2038,19 +2057,22 @@ class GatewayManager:
                     return {"status": "ignored", "reason": "peer_bot_loop_guard", "async": False}
                 recent.append(now_mono)
                 self._peer_bot_turns[guard_key] = recent
-        elif msg.chat_id:
-            # A human message resets any peer-bot ping-pong counter for that chat.
-            guard_key = f"{msg.platform}:{msg.chat_id}"
-            with self._lock:
-                self._peer_bot_turns.pop(guard_key, None)
+        else:
+            if is_non_owner and str(msg.text or "").lstrip().startswith("/"):
+                return {"status": "ignored", "reason": "non_owner_command_ignored", "async": False}
+            if msg.chat_id:
+                # A human message resets any peer-bot ping-pong counter for that chat.
+                guard_key = f"{msg.platform}:{msg.chat_id}"
+                with self._lock:
+                    self._peer_bot_turns.pop(guard_key, None)
 
-        if msg.is_dm:
+        if msg.is_dm and not is_non_owner:
             try:
                 self.store.record_owner_dm(msg.platform, msg.chat_id, user_id=msg.sender_id)
             except OSError:
                 pass
 
-        cmd_reply = commands.handle_command(self, msg)
+        cmd_reply = None if is_non_owner else commands.handle_command(self, msg)
         if cmd_reply is not None:
             if not getattr(msg, "is_bot", False):
                 with self._lock:
@@ -2088,8 +2110,7 @@ class GatewayManager:
 
         images, file_notes = self._prepare_attachments(msg.attachments, session_dir=controller.dir)
         raw_text = msg.text.strip()
-        is_peer_bot = bool(getattr(msg, "is_bot", False))
-        if not is_peer_bot and raw_text and _QUIET_PHRASE_RE.search(raw_text):
+        if not is_non_owner and raw_text and _QUIET_PHRASE_RE.search(raw_text):
             try:
                 assistant_home.set_quiet_mode(hours=12.0, widen_factor=1.5)
             except OSError:
@@ -2125,12 +2146,14 @@ class GatewayManager:
                         entry["latest_msg"] = msg
                         entry["controller"] = controller
                         entry["adapter"] = adapter
+                        entry["is_group_member"] = is_group_member
                     else:
                         entry = {
                             "texts": [raw_text],
                             "latest_msg": msg,
                             "controller": controller,
                             "adapter": adapter,
+                            "is_group_member": is_group_member,
                             "timer": None,
                             "gen": 0,
                         }
@@ -2168,6 +2191,7 @@ class GatewayManager:
             raw_text=raw_text,
             images=images,
             file_notes=file_notes,
+            is_group_member=is_group_member,
         )
 
     def _flush_burst(self, burst_key: tuple[str, str, str], expected_gen: int) -> None:
@@ -2187,6 +2211,7 @@ class GatewayManager:
             raw_text=merged_text,
             images=[],
             file_notes=[],
+            is_group_member=bool(entry.get("is_group_member", False)),
         )
 
     def _flush_busy_burst(self, burst_key: tuple[str, str, str], expected_gen: int) -> None:
@@ -2207,6 +2232,7 @@ class GatewayManager:
             images=[],
             file_notes=[],
             from_busy_burst=True,
+            is_group_member=bool(entry.get("is_group_member", False)),
         )
 
     def _flush_busy_bursts_for_chat(self, platform: str, chat_id: str) -> None:
@@ -2235,6 +2261,7 @@ class GatewayManager:
                 images=[],
                 file_notes=[],
                 from_busy_burst=True,
+                is_group_member=bool(entry.get("is_group_member", False)),
             )
 
     def _ensure_delivery_stream(
@@ -2405,6 +2432,7 @@ class GatewayManager:
         reacted_ok: bool,
         thinking_emoji: str,
         thinking_rid: str,
+        is_group_member: bool = False,
     ) -> None:
         with self._triage_lock_for(key):
             with self._lock:
@@ -2436,8 +2464,11 @@ class GatewayManager:
                 recalled_ctx = ""
 
             is_peer_bot = bool(getattr(msg, "is_bot", False))
-            bot_prefix = self._peer_bot_prefix(msg)
-            triage_text = f"{bot_prefix}\n{raw_text}" if (bot_prefix and raw_text) else (bot_prefix or raw_text)
+            sender_prefix = (
+                self._peer_bot_prefix(msg)
+                or (self._group_member_prefix(msg) if is_group_member else "")
+            )
+            triage_text = f"{sender_prefix}\n{raw_text}" if (sender_prefix and raw_text) else (sender_prefix or raw_text)
             active_workers = self._active_workers_snapshot()
             try:
                 triage_cfg: dict[str, Any] | None = triage.load_triage_config()
@@ -2784,7 +2815,7 @@ class GatewayManager:
             send_mode = "queue" if (route == "defer" and still_busy) else "steer"
             try:
                 expanded = self.hub.expand(controller, raw_text)
-                framed = self._frame_inbound_text(msg, expanded)
+                framed = self._frame_inbound_text(msg, expanded, is_group_member=is_group_member)
                 outcome = controller.send(
                     framed,
                     images=[],
@@ -2874,6 +2905,7 @@ class GatewayManager:
         images: list[tuple[str, bytes]],
         file_notes: list[str],
         from_busy_burst: bool = False,
+        is_group_member: bool = False,
     ) -> dict[str, Any]:
         key = (controller.dir.name, msg.platform, msg.chat_id)
         burst_key = (msg.platform, msg.chat_id, msg.sender_id)
@@ -2941,12 +2973,14 @@ class GatewayManager:
                             entry["latest_msg"] = msg
                             entry["controller"] = controller
                             entry["adapter"] = adapter
+                            entry["is_group_member"] = is_group_member
                         else:
                             entry = {
                                 "texts": [raw_text],
                                 "latest_msg": msg,
                                 "controller": controller,
                                 "adapter": adapter,
+                                "is_group_member": is_group_member,
                                 "timer": None,
                                 "gen": 0,
                             }
@@ -2986,6 +3020,7 @@ class GatewayManager:
                     "reacted_ok": reacted_ok,
                     "thinking_emoji": thinking_emoji,
                     "thinking_rid": thinking_rid,
+                    "is_group_member": is_group_member,
                 },
                 name="ray-triage",
                 daemon=True,
@@ -3010,7 +3045,7 @@ class GatewayManager:
             expanded = self.hub.expand(controller, text)
             send_mode = "queue" if (is_busy and getattr(msg, "is_bot", False)) else "steer"
             outcome = controller.send(
-                self._frame_inbound_text(msg, expanded),
+                self._frame_inbound_text(msg, expanded, is_group_member=is_group_member),
                 images=images,
                 mode=send_mode,
                 source=f"gateway:{msg.platform}",

@@ -1545,7 +1545,7 @@ class FeishuAdapter(PlatformAdapter):
         chat_type = str(getattr(sdk_msg, "chat_type", None) or getattr(conv, "chat_type", "p2p") or "p2p").lower()
         is_dm = chat_type in ("p2p", "private")
 
-        if sender_is_bot and not self.bot_open_id and self._channel is not None:
+        if not is_dm and not self.bot_open_id and self._channel is not None:
             ident_attr = getattr(self._channel, "bot_identity", None)
             self._sync_bot_identity_obj(ident_attr() if callable(ident_attr) else ident_attr)
         mentions = list(getattr(sdk_msg, "mentions", None) or ())
