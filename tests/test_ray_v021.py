@@ -480,7 +480,7 @@ def test_notify_on_save_redacted_wakeup_vs_quiet_manual_secret_and_cli(tmp_path,
             assert cb_resp["toast"]["type"] == "success"
             assert os.environ["RAY_V021_WAKE_TOKEN"] == fake_env_secret
 
-            wait_until(lambda: any("CONT_REPLY_ENV_OK" in json.dumps(m) for m in sent_msgs), timeout=15.0)
+            wait_until(lambda: any("CONT_REPLY_ENV_OK" in json.dumps(c) for c in sent_cards), timeout=15.0)
             req_blob = json.dumps(srv.requests[0], ensure_ascii=False)
             assert "[secret-card-saved]" in req_blob
             assert "kind=env target=RAY_V021_WAKE_TOKEN" in req_blob
@@ -597,14 +597,14 @@ def test_notify_on_save_redacted_wakeup_vs_quiet_manual_secret_and_cli(tmp_path,
                     },
                 },
             })
-            wait_until(lambda: any("CONT_REPLY_PROVIDER_OK" in json.dumps(m) for m in sent_msgs), timeout=15.0)
+            wait_until(lambda: any("CONT_REPLY_PROVIDER_OK" in json.dumps(c) for c in sent_cards), timeout=15.0)
             assert order_events == ["activated:fake", "wakeup:fake"]
 
         # Verify zero plaintext secret leakage in transcript, episodes.sqlite, sent messages, or logs.
         canon = hub.ensure_assistant_session()
         tx_text = (canon.dir / "transcript.json").read_text(encoding="utf-8")
         ep_text = _dump_sqlite_text(assistant_home.episodes_db_path())
-        msgs_text = json.dumps(sent_msgs, ensure_ascii=False)
+        msgs_text = json.dumps({"msgs": sent_msgs, "cards": sent_cards}, ensure_ascii=False)
         for sec in (fake_env_secret, fake_quiet_secret, fake_alias_secret, fake_prov_secret):
             assert sec not in tx_text
             assert sec not in ep_text
