@@ -139,6 +139,21 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Feishu Notification Cards, Linux Linger Fixes & Group Mention Allowlist (`v0.2.36`)
+
+- **Feishu proactive notifications default to interactive cards (PR #28)**: `notify_owner` / `deliver_proactive`
+  now send Feishu notifications as schema 2.0 interactive cards by default (while preserving `--as-text` and
+  explicit or inline `@mentions` as standard text) and bold non-empty `subject` headers before chunking without
+  repeating an existing title.
+- **Linux `systemd` onboarding & adapter readiness fixes (PR #29)**: `_default_runner` sets `stdin=DEVNULL` and
+  `loginctl enable-linger` passes `--no-ask-password` to stop `/usr/bin/pkttyagent` TTY leaks, checks
+  `loginctl show-user <user> -p Linger` before attempting `enable-linger`, and waits for pending gateway
+  adapters to settle before reporting connected status.
+- **Opt-in per-group non-owner human `@mention` allowlist (PR #30)**: `allowed_mention_group_ids` in
+  `channels.json` lets non-owner human members `@mention` the bot in explicitly allowlisted groups with
+  `[Group member @mention | <who>]` sender attribution, while blocking non-owner slash commands, DMs, quiet-mode
+  triggers, busy-turn interrupts, background worker control, mid-turn steering, and self-trigger loops.
+
 ### Upstream Runtime Hardening & Optional Per-Turn Refusal Fallback (`v0.2.35`)
 
 - **Selective upstream FreeHand runtime/provider/MCP/concurrency hardening (PR #27)**: cherries 9 core fixes from
