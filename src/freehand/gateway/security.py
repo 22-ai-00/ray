@@ -278,24 +278,26 @@ class ChannelStore:
         if self.is_owner(msg.platform, msg.sender_id):
             return AuthDecision(allowed=True, reason="owner_dm" if msg.is_dm else "owner_group")
         if not msg.is_dm:
-            if getattr(msg, "is_bot", False):
-                if getattr(msg, "mentioned_bot", False):
-                    cfg = self.adapter_config(msg.platform) or {}
-                    peers = self._parse_id_set(cfg.get("peer_bot_open_ids"))
-                    self_ids = self._parse_id_set(cfg.get("self_open_ids"))
-                    bot_oid = str(cfg.get("bot_open_id") or "").strip()
-                    if bot_oid:
-                        self_ids.add(bot_oid)
-                    if peers and msg.sender_id in peers and msg.sender_id not in self_ids:
-                        return AuthDecision(allowed=True, reason="peer_bot_group_mention")
+            if not getattr(msg, "mentioned_bot", False):
                 return AuthDecision(allowed=False, reason="group_non_owner_ignored", reply_text=None)
-            if getattr(msg, "mentioned_bot", False):
-                chat_id = str(msg.chat_id or "").strip()
-                if chat_id:
-                    cfg = self.adapter_config(msg.platform) or {}
-                    allowed_groups = self._parse_id_set(cfg.get("allowed_mention_group_ids"))
-                    if chat_id in allowed_groups:
-                        return AuthDecision(allowed=True, reason="group_member_mention")
+            cfg = self.adapter_config(msg.platform) or {}
+            self_ids = self._parse_id_set(cfg.get("self_open_ids"))
+            bot_oid = str(cfg.get("bot_open_id") or "").strip()
+            if bot_oid:
+                self_ids.add(bot_oid)
+            sender_id = str(msg.sender_id or "").strip()
+            if not sender_id or sender_id in self_ids:
+                return AuthDecision(allowed=False, reason="group_non_owner_ignored", reply_text=None)
+            if getattr(msg, "is_bot", False):
+                peers = self._parse_id_set(cfg.get("peer_bot_open_ids"))
+                if peers and sender_id in peers:
+                    return AuthDecision(allowed=True, reason="peer_bot_group_mention")
+                return AuthDecision(allowed=False, reason="group_non_owner_ignored", reply_text=None)
+            chat_id = str(msg.chat_id or "").strip()
+            if chat_id:
+                allowed_groups = self._parse_id_set(cfg.get("allowed_mention_group_ids"))
+                if chat_id in allowed_groups:
+                    return AuthDecision(allowed=True, reason="group_member_mention")
             return AuthDecision(allowed=False, reason="group_non_owner_ignored", reply_text=None)
         if getattr(msg, "is_bot", False):
             return AuthDecision(allowed=False, reason="bot_dm_ignored", reply_text=None)

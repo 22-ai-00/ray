@@ -10,7 +10,7 @@ from freehand.assistant import home as assistant_home
 from freehand.gateway.adapters.feishu import FeishuAdapter, parse_feishu_event
 from freehand.gateway.manager import FEISHU_INBOUND_TAG, GatewayManager
 from freehand.gateway.security import ChannelStore
-from freehand.gateway.types import InboundMessage
+from freehand.gateway.types import Attachment, InboundMessage
 from repl_driver import wait_until
 
 
@@ -164,16 +164,45 @@ def test_channel_store_authorize_group_member_mention_allowlist_and_boundaries(t
     )
     assert owner_grp.allowed is True and owner_grp.reason == "owner_group"
 
+    # 10. Self IDs and blank sender_id are denied even when is_bot=False in an allowlisted group.
+    store.set_adapter_config(
+        "feishu",
+        {
+            "bot_open_id": "ou_self",
+            "self_open_ids": ["ou_self_alias"],
+            "allowed_mention_group_ids": ["oc_allowed_1"],
+        },
+    )
+    for bad_sender in ("ou_self", "ou_self_alias", "  "):
+        denied_self = store.authorize(
+            InboundMessage(
+                platform="feishu",
+                chat_id="oc_allowed_1",
+                sender_id=bad_sender,
+                is_dm=False,
+                text="ping",
+                mentioned_bot=True,
+                is_bot=False,
+            )
+        )
+        assert denied_self.allowed is False and denied_self.reason == "group_non_owner_ignored"
+
 
 class _FakeController:
     def __init__(self, session_dir):
         self.dir = session_dir
         self.busy = False
         self.sent: list[str] = []
+        self.send_calls: list[tuple[str, str]] = []
+        self.interrupt_calls = 0
 
     def send(self, text, *, images=None, mode="steer", source="", origin=None):
         self.sent.append(text)
-        return "started"
+        self.send_calls.append((text, mode))
+        return "queued" if self.busy else "started"
+
+    def interrupt(self):
+        self.interrupt_calls += 1
 
 
 def _make_gateway(tmp_path, *, debounce_s: float = 0.0):
@@ -509,3 +538,166 @@ def test_manager_busy_triage_preserves_group_member_prefix_and_non_feishu_framin
         assert ctrl.sent[0] == f"{FEISHU_INBOUND_TAG}\n[Group member @mention | Alice]\n顺便帮我查下这个接口"
     finally:
         gw.stop()
+
+
+def test_manager_blocks_group_member_interrupt_worker_control_and_busy_steer(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_ASSISTANT_HOME", str(tmp_path / "home"))
+    gw, _store, ctrl = _make_gateway(tmp_path, debounce_s=0.0)
+    worker_sent: list[tuple[str, str]] = []
+    worker_spawned: list[tuple[str, dict]] = []
+    gw.hub.workers = SimpleNamespace(
+        list_workers=lambda **_kw: {"workers": [{"id": "w-1", "title": "Job", "status": "running"}]},
+        send=lambda wid, msg: worker_sent.append((wid, msg)),
+        spawn=lambda prompt, **kw: worker_spawned.append((prompt, kw)) or {"title": kw.get("title", "")},
+    )
+    ctrl.busy = True
+    ctrl.agent = SimpleNamespace(cfg={"provider": "openai-chat", "model": "mock"})
+    gw._snapshot_busy_context = lambda *_a, **_kw: {
+        "elapsed_s": 10.0,
+        "tool_count": 2,
+        "turn_text": "owner task",
+        "recent_steps": [],
+        "retrying": False,
+    }
+    try:
+        # 1. Natural interrupt phrases from non-owner group member never interrupt and always queue.
+        triage_results: list[dict | Exception] = [
+            {"route": "interrupt", "ack": "", "reply": ""},
+            {"route": "interrupt", "ack": "", "reply": ""},
+            {"route": "steer_worker", "ack": "", "reply": "", "target_worker_id": "w-1", "worker_message": "x"},
+            {"route": "spawn_worker", "ack": "", "reply": "", "worker_title": "T", "worker_prompt": "P"},
+            {"route": "steer", "ack": "", "reply": ""},
+            RuntimeError("triage boom"),
+        ]
+
+        def fake_triage(_controller, _text, **_kwargs):
+            item = triage_results.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        gw._triage_fn = fake_triage
+        for idx, body in enumerate(["先停一下", "stop now", "改下后台", "另开任务", "补充一下", "异常回退"]):
+            res = gw.handle_inbound(
+                InboundMessage(
+                    platform="feishu",
+                    chat_id="oc_allowed",
+                    sender_id="ou_member",
+                    sender_name="Alice",
+                    is_dm=False,
+                    text=body,
+                    mentioned_bot=True,
+                    is_bot=False,
+                    message_id=f"om_blk_{idx}",
+                )
+            )
+            assert res["status"] == "triaging"
+        wait_until(lambda: len(ctrl.send_calls) == 6, timeout=3.0)
+        assert ctrl.interrupt_calls == 0
+        assert worker_sent == []
+        assert worker_spawned == []
+        assert [mode for _txt, mode in ctrl.send_calls] == ["queue"] * 6
+
+        # 2. Untriaged busy path (no triage backend or with attachment) queues instead of steering.
+        ctrl.agent = None
+        gw._triage_fn = None
+        r_plain = gw.handle_inbound(
+            InboundMessage(
+                platform="feishu",
+                chat_id="oc_allowed",
+                sender_id="ou_member",
+                sender_name="Alice",
+                is_dm=False,
+                text="顺便看一眼",
+                mentioned_bot=True,
+                is_bot=False,
+                message_id="om_blk_plain",
+            )
+        )
+        r_att = gw.handle_inbound(
+            InboundMessage(
+                platform="feishu",
+                chat_id="oc_allowed",
+                sender_id="ou_member",
+                sender_name="Alice",
+                is_dm=False,
+                text="看这个图",
+                attachments=[Attachment(kind="image", name="a.png", mime="image/png", data=b"\x89PNG\r\n\x1a\n")],
+                mentioned_bot=True,
+                is_bot=False,
+                message_id="om_blk_att",
+            )
+        )
+        assert r_plain["status"] == "queued"
+        assert r_att["status"] == "queued"
+        assert [mode for _txt, mode in ctrl.send_calls[-2:]] == ["queue", "queue"]
+    finally:
+        gw.stop()
+
+
+def test_feishu_mention_slash_command_blocked_and_bot_identity_variants(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_ASSISTANT_HOME", str(tmp_path / "home"))
+    event = {
+        "event": {
+            "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_member"}},
+            "message": {
+                "message_id": "om_cmd_1",
+                "chat_id": "oc_allowed",
+                "chat_type": "group",
+                "message_type": "text",
+                "create_time": str(int(time.time() * 1000)),
+                "content": json.dumps({"text": "@_user_1 /model"}),
+                "mentions": [{"key": "@_user_1", "id": {"open_id": "ou_self"}, "name": "Ray"}],
+            },
+        }
+    }
+    parsed = parse_feishu_event(event, bot_open_id="ou_self")
+    assert parsed is not None and parsed.text == "/model"
+
+    gw, _store, ctrl = _make_gateway(tmp_path, debounce_s=0.0)
+    try:
+        assert gw.handle_inbound(parsed) == {
+            "status": "ignored",
+            "reason": "non_owner_command_ignored",
+            "async": False,
+        }
+        assert ctrl.sent == []
+    finally:
+        gw.stop()
+
+    # Non-callable bot_identity syncs cleanly.
+    got_obj: list[InboundMessage] = []
+    ad_obj = FeishuAdapter({"app_id": "a", "app_secret": "s"})
+    ad_obj._on_message = got_obj.append
+    ad_obj._channel = SimpleNamespace(bot_identity=SimpleNamespace(open_id="ou_self_obj"))
+    sdk_msg = SimpleNamespace(
+        id="om_obj_1",
+        message_id="om_obj_1",
+        create_time=int(time.time() * 1000),
+        chat_id="oc_allowed",
+        chat_type="group",
+        sender_id="ou_member",
+        sender_name="Alice",
+        sender_type="user",
+        sender=SimpleNamespace(open_id="ou_member", display_name="Alice", sender_type="user", is_bot=False),
+        mentions=[SimpleNamespace(open_id="ou_self_obj", is_bot=True)],
+        mentioned_bot=False,
+        body_text="@_user_1 /model",
+        content_text="@_user_1 /model",
+        reply_to_message_id=None,
+        resources=[],
+        raw={},
+    )
+    asyncio.run(ad_obj._on_sdk_message(sdk_msg))
+    assert ad_obj.bot_open_id == "ou_self_obj"
+    assert len(got_obj) == 1 and got_obj[0].text == "/model"
+
+    # Missing bot_identity does not raise.
+    got_missing: list[InboundMessage] = []
+    ad_missing = FeishuAdapter({"app_id": "a", "app_secret": "s"})
+    ad_missing._on_message = got_missing.append
+    ad_missing._channel = SimpleNamespace()
+    sdk_msg_missing = SimpleNamespace(**{**sdk_msg.__dict__, "mentioned_bot": True, "body_text": "@_user_1 hi"})
+    asyncio.run(ad_missing._on_sdk_message(sdk_msg_missing))
+    assert ad_missing.bot_open_id == ""
+    assert len(got_missing) == 1 and got_missing[0].text == "hi"

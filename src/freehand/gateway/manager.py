@@ -2438,7 +2438,8 @@ class GatewayManager:
             with self._lock:
                 cur_stream = self._deliveries.get(key)
             is_peer_bot = bool(getattr(msg, "is_bot", False))
-            if not is_peer_bot and cur_stream is not None:
+            is_non_owner = is_peer_bot or is_group_member
+            if not is_non_owner and cur_stream is not None:
                 cur_stream.record_side_interaction()
             fresh = self._snapshot_busy_context(controller, cur_stream)
             eff_turn_text = str(fresh.get("turn_text") or snap_turn_text)
@@ -2463,12 +2464,15 @@ class GatewayManager:
             except Exception:  # noqa: BLE001
                 recalled_ctx = ""
 
-            is_peer_bot = bool(getattr(msg, "is_bot", False))
             sender_prefix = (
                 self._peer_bot_prefix(msg)
                 or (self._group_member_prefix(msg) if is_group_member else "")
             )
-            triage_text = f"{sender_prefix}\n{raw_text}" if (sender_prefix and raw_text) else (sender_prefix or raw_text)
+            triage_text = (
+                f"{sender_prefix}\n{raw_text}"
+                if (sender_prefix and raw_text)
+                else (sender_prefix or raw_text)
+            )
             active_workers = self._active_workers_snapshot()
             try:
                 triage_cfg: dict[str, Any] | None = triage.load_triage_config()
@@ -2489,7 +2493,7 @@ class GatewayManager:
                     recent_conversation = []
 
             decision: dict[str, str] | None = None
-            if eff_retrying and not is_peer_bot and self._triage_fn is None:
+            if eff_retrying and not is_non_owner and self._triage_fn is None:
                 decision = triage.fallback_busy_decision(
                     raw_text,
                     active_turn_text=eff_turn_text,
@@ -2533,7 +2537,7 @@ class GatewayManager:
                     decision = None
 
             parsed_ok = False
-            route = "defer" if is_peer_bot else "steer"
+            route = "defer" if is_non_owner else "steer"
             ack_text = ""
             reply_text = ""
             target_worker_id = ""
@@ -2591,14 +2595,14 @@ class GatewayManager:
                     elapsed_s=eff_elapsed_s,
                     retrying=eff_retrying,
                     previous_reply=last_reply,
-                    is_peer_bot=is_peer_bot,
+                    is_peer_bot=is_non_owner,
                     active_workers=active_workers,
                 )
                 route = fb["route"]
                 ack_text = fb["ack"]
                 reply_text = fb["reply"]
             elif (
-                not is_peer_bot
+                not is_non_owner
                 and route == "steer"
                 and (
                     triage.is_pure_status_query(raw_text)
@@ -2625,6 +2629,8 @@ class GatewayManager:
 
             if is_peer_bot and route in ("interrupt", "steer_worker", "spawn_worker"):
                 route, ack_text, reply_text = "defer", "", ""
+            elif is_group_member and route in ("interrupt", "steer_worker", "spawn_worker", "steer"):
+                route, ack_text, reply_text = "defer", "", ""
 
             if self._closed:
                 if reacted_ok:
@@ -2633,7 +2639,7 @@ class GatewayManager:
 
             if route == "quick_reply":
                 if (
-                    not is_peer_bot
+                    not is_non_owner
                     and last_reply
                     and reply_text.strip() == last_reply.strip()
                     and triage.is_pure_status_query(raw_text)
@@ -2667,7 +2673,7 @@ class GatewayManager:
                         pass
                 return
 
-            if route == "interrupt" and not is_peer_bot:
+            if route == "interrupt" and not is_non_owner:
                 burst_key = (msg.platform, msg.chat_id, msg.sender_id)
                 self._cancel_burst(burst_key)
                 self._cancel_busy_burst(burst_key)
@@ -2701,7 +2707,7 @@ class GatewayManager:
                         pass
                 return
 
-            if route == "steer_worker" and not is_peer_bot:
+            if route == "steer_worker" and not is_non_owner:
                 wm = getattr(self.hub, "workers", None)
                 send_fn = getattr(wm, "send", None)
                 active_map = {w["id"]: w for w in active_workers if w.get("id")}
@@ -2747,7 +2753,7 @@ class GatewayManager:
                     )
                     route, ack_text, reply_text = "defer", "", ""
 
-            if route == "spawn_worker" and not is_peer_bot:
+            if route == "spawn_worker" and not is_non_owner:
                 wm = getattr(self.hub, "workers", None)
                 spawn_fn = getattr(wm, "spawn", None)
                 if callable(spawn_fn) and worker_prompt:
@@ -2859,7 +2865,7 @@ class GatewayManager:
                 if reacted_ok and stream is not None and msg.message_id:
                     stream.track_thinking_reaction(msg.message_id, thinking_rid)
                 if route == "defer":
-                    if not ack_text or (not is_peer_bot and last_reply and ack_text.strip() == last_reply.strip()):
+                    if not ack_text or (not is_non_owner and last_reply and ack_text.strip() == last_reply.strip()):
                         final_ack = triage.default_defer_ack(
                             raw_text,
                             previous_reply=last_reply,
@@ -2883,7 +2889,7 @@ class GatewayManager:
                     if elapsed >= _TRIAGE_STEER_ACK_MIN_S and stream.claim_queued_notice(
                         now_ack, interval_s=_QUEUED_NOTICE_INTERVAL_S
                     ):
-                        if not ack_text or (not is_peer_bot and last_reply and ack_text.strip() == last_reply.strip()):
+                        if not ack_text or (not is_non_owner and last_reply and ack_text.strip() == last_reply.strip()):
                             final_ack = triage.default_steer_ack(
                                 raw_text,
                                 previous_reply=last_reply,
@@ -2923,13 +2929,14 @@ class GatewayManager:
         snap_side_exchanges = list(ctx.get("recent_side_exchanges") or ())
 
         is_peer_bot = bool(getattr(msg, "is_bot", False))
-        if is_busy and not is_peer_bot and existing_stream is not None:
+        is_non_owner = is_peer_bot or is_group_member
+        if is_busy and not is_non_owner and existing_stream is not None:
             existing_stream.record_side_interaction()
-        is_natural_interrupt = not is_peer_bot and triage.is_natural_interrupt_request(raw_text)
+        is_natural_interrupt = not is_non_owner and triage.is_natural_interrupt_request(raw_text)
         if is_natural_interrupt and not from_busy_burst:
             self._cancel_busy_burst(burst_key)
         is_fast_human_busy = (
-            not is_peer_bot
+            not is_non_owner
             and (
                 is_natural_interrupt
                 or triage.is_pure_status_query(raw_text)
@@ -3043,7 +3050,7 @@ class GatewayManager:
 
         try:
             expanded = self.hub.expand(controller, text)
-            send_mode = "queue" if (is_busy and getattr(msg, "is_bot", False)) else "steer"
+            send_mode = "queue" if (is_busy and is_non_owner) else "steer"
             outcome = controller.send(
                 self._frame_inbound_text(msg, expanded, is_group_member=is_group_member),
                 images=images,
