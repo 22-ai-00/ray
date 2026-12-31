@@ -212,13 +212,13 @@ proxy settings (including SOCKS proxies via `socksio`).
   recovery without repeating rejected summaries, offline/mid-turn transcript-edit safety, thread-ID temp files in
   `auth.Store._write_private`, and persistent MCP busy-server preservation with serialized concurrent starts.
 
-### Cron Profile Routing, Post-Restart Update Receipts & Feishu Inline `@` Auto-Text (`v0.2.34`)
+### Cron Profile Routing & Feishu Inline `@` Auto-Text (`v0.2.34`)
 
 - **Named profile routing for scheduled workers (`ray cron`)**: `ray cron add --profile <name>` and
   `ray cron profile <id> [<name>|--clear]` (plus `POST /api/assistant/schedules` and
   `POST /api/assistant/schedules/<id>/profile`) route `target="worker"` schedules to named profiles in
   `providers.json` using an additive `schedules.profile` column (`ALTER TABLE schedules ADD COLUMN profile TEXT`,
-  read-only safe on legacy DBs) and isolated per-controller `FallbackState` in `Hub.controller`.
+  read-only safe on legacy DBs).
 - **Feishu inline `<at user_id="...">` auto-text & chunk-boundary safety**: outbound Feishu replies containing
   un-fenced inline `<at user_id="...">` tags automatically downgrade to standard text for real `@` mentions while
   enforcing the fail-closed self-mention loop guard and leaving fenced/inline code examples as interactive cards;
