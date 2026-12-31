@@ -275,8 +275,7 @@ class _DeliveryStream:
                 return True
             return False
 
-    def record_side_interaction(self, now: float | None = None) -> None:
-        del now
+    def record_side_interaction(self) -> None:
         with self._notice_lock:
             self._suppress_checkin_turn = True
 
@@ -663,12 +662,9 @@ class _DeliveryStream:
                 snap = {
                     "busy": bool(getattr(self.controller, "busy", False)),
                     "elapsed_s": fallback_elapsed,
-                    "step_elapsed_s": 0.0,
-                    "idle_s": fallback_elapsed,
                     "tool_name": "",
                     "doing": getattr(self.controller, "doing", None),
                     "retrying": bool(getattr(self.controller, "retry", None)),
-                    "tool_count": int(getattr(self.controller, "active_tool_count", 0) or 0),
                     "active_turn_text": str(getattr(self.controller, "active_turn_text", "") or ""),
                     "recent_steps": list(getattr(self.controller, "active_recent_steps", ()) or ()),
                     "reasoning_summary": str(getattr(self.controller, "active_reasoning_summary", "") or ""),
@@ -680,7 +676,6 @@ class _DeliveryStream:
                 return
             try:
                 elapsed_s = float(snap.get("elapsed_s") or 0.0)
-                step_elapsed_s = float(snap.get("step_elapsed_s") or 0.0)
             except (TypeError, ValueError):
                 return
             if elapsed_s < threshold_s:
@@ -706,7 +701,6 @@ class _DeliveryStream:
             else:
                 doing_str = str(raw_doing or "").strip()
             tool_name_str = str(snap.get("tool_name") or "")
-            tool_count_int = int(snap.get("tool_count") or 0)
             recent_steps_list = [str(s) for s in (snap.get("recent_steps") or ()) if str(s or "").strip()]
             reasoning_str = str(snap.get("reasoning_summary") or "")
 
@@ -716,11 +710,9 @@ class _DeliveryStream:
                         self.controller,
                         turn_text,
                         elapsed_s=elapsed_s,
-                        step_elapsed_s=step_elapsed_s,
                         tool_name=tool_name_str,
                         doing=doing_str,
                         retrying=retrying_flag,
-                        tool_count=tool_count_int,
                         recent_steps=recent_steps_list,
                         reasoning_summary=reasoning_str,
                         triage_config=cfg,

@@ -798,22 +798,18 @@ def generate_proactive_checkin_message(
     active_turn_text: str,
     *,
     elapsed_s: float = 0.0,
-    step_elapsed_s: float = 0.0,
     tool_name: str = "",
     doing: str = "",
     retrying: bool = False,
-    tool_count: int = 0,
     recent_steps: list[str] | None = None,
     reasoning_summary: str = "",
     persona_cue: str | None = None,
     triage_config: dict[str, Any] | None = None,
     timeout_s: float | None = None,
     lang: str = "",
-    checkin_index: int = 1,
     runner: Callable[[str], str] | None = None,
 ) -> str:
     """Ask the fast triage model for SKIP ('') or one natural summary sentence; never fall back to templates."""
-    del step_elapsed_s, tool_count, checkin_index
     zh = _resolve_checkin_zh(active_turn_text, lang=lang)
     eff_triage_cfg = _normalize_triage_config(triage_config) if triage_config is not None else load_triage_config()
     cfg_cap = min(float(eff_triage_cfg["timeout_s"]), DEFAULT_PROACTIVE_CHECKIN_TIMEOUT_S)
