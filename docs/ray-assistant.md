@@ -224,10 +224,6 @@ proxy settings (including SOCKS proxies via `socksio`).
   `POST /api/assistant/schedules/<id>/profile`) route `target="worker"` schedules to named profiles in
   `providers.json` using an additive `schedules.profile` column (`ALTER TABLE schedules ADD COLUMN profile TEXT`,
   read-only safe on legacy DBs) and isolated per-controller `FallbackState` in `Hub.controller`.
-- **Post-restart owner receipts for Linux `systemd` self-updates**: in-cgroup `ray update` widens the default
-  pre-stop grace delay to `8.0`s and sends a best-effort completion or failure receipt to `/api/assistant/notify`
-  after restart (including local-only gateways without external channels), using `shlex.quote`, loopback-only HTTP
-  with proxy bypass, bearer/`sk-` redaction, strict exit-code preservation (`|| true`), and `--no-notify` opt-out.
 - **Feishu inline `<at user_id="...">` auto-text & chunk-boundary safety**: outbound Feishu replies containing
   un-fenced inline `<at user_id="...">` tags automatically downgrade to standard text for real `@` mentions while
   enforcing the fail-closed self-mention loop guard and leaving fenced/inline code examples as interactive cards;
