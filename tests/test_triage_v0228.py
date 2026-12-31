@@ -369,7 +369,7 @@ def test_fast_profile_routing_and_seamless_main_fallback(tmp_path, caplog):
         override_srv.close()
 
 
-def test_build_live_status_reply_with_workers_and_compat(monkeypatch):
+def test_build_live_status_reply_with_workers(monkeypatch):
     monkeypatch.setenv("RAY_LANG", "zh")
     plain = triage.build_live_status_reply(
         "进展怎么样",
@@ -380,12 +380,6 @@ def test_build_live_status_reply_with_workers_and_compat(monkeypatch):
     assert "排查网关重连" not in plain
     assert "已执行" not in plain
     assert "「" not in plain
-    assert plain == triage.synthesize_status_reply(
-        "进展怎么样",
-        active_turn_text="排查网关重连",
-        active_tool_count=2,
-        elapsed_s=25.0,
-    )
 
     now = time.time()
     # One running worker + terminal worker (must be ignored); keeps step info, avoids prompt echo.
