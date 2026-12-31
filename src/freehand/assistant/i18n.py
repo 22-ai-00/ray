@@ -384,24 +384,6 @@ def format_failover_notice(
     )
 
 
-def format_refusal_fallback_notice(
-    primary: str,
-    fallback: str,
-    *,
-    lang: str | None = None,
-    home: Path | str | Any | None = None,
-) -> str:
-    return tr(
-        f"⚠️ 主模型 {primary} 触发上游安全拦截，本轮已临时降级到备用模型 {fallback} 完成（下轮自动恢复主模型）",
-        (
-            f"⚠️ Primary model {primary} triggered a safety classifier refusal; "
-            f"temporarily fell back to {fallback} for this turn only (primary resumes next turn)."
-        ),
-        lang=lang,
-        home=home,
-    )
-
-
 def format_recovery_notice(
     primary: str,
     *,
@@ -424,7 +406,6 @@ __all__ = [
     "detect_system_language",
     "format_failover_notice",
     "format_recovery_notice",
-    "format_refusal_fallback_notice",
     "get_language_preference",
     "is_zh",
     "resolve_language",

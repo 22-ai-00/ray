@@ -10,7 +10,6 @@ from __future__ import annotations
 import base64
 import codecs
 import contextlib
-import copy
 import json
 import math
 import os
@@ -1081,26 +1080,6 @@ class Controller:
         was_degraded = self._fallback_state.was_primary_degraded(primary)
         return primary, fallbacks, cooldown_s, was_degraded
 
-    def _refusal_fallback_profile(self, current_profile: str) -> str:
-        if os.environ.get("FREEHAND_API_BASE"):
-            return ""
-        try:
-            fb_cfg = self._provider_store().get_fallback_config()
-        except Exception:  # noqa: BLE001
-            return ""
-        rf = str(fb_cfg.get("refusal_fallback") or "").strip()
-        if not rf or rf == current_profile:
-            return ""
-        active = str(fb_cfg.get("active") or "").strip()
-        configured = [p for p in (fb_cfg.get("fallbacks") or []) if p]
-        worker_prof = str(session.info(self.dir).get("worker_profile") or "").strip()
-        allowed = {p for p in (active, worker_prof, *configured) if p}
-        if current_profile and allowed and current_profile not in allowed:
-            return ""
-        if not current_profile and not assistant_home.is_canonical_session(self.dir):
-            return ""
-        return rf
-
     def _ordered_candidates(self, primary: str, fallbacks: list[str], now: float) -> tuple[list[str], bool]:
         if self._fallback_state.is_primary_degraded(primary, now=now):
             healthy = [p for p in fallbacks if not self._fallback_state.is_degraded(p, now=now)]
@@ -1116,19 +1095,6 @@ class Controller:
             bridge_token=bridge_token,
         )
         self._apply_provider_profile_now(overrides)
-
-    def _restore_session_config(self, prev_cfg: dict[str, Any], prev_disk_cfg: dict[str, Any] | None) -> None:
-        orig_proto = str(prev_cfg.get("provider") or "openai-responses")
-        orig_model = str(prev_cfg.get("model") or "")
-        if orig_proto != self.agent.provider.name:
-            route_settings = {k: v for k, v in prev_cfg.items() if k not in ("model", "provider")}
-            self.agent.switch_api(orig_model, orig_proto, **route_settings)
-        if prev_disk_cfg is not None:
-            session._atomic_write_json(self.dir / "config.json", prev_disk_cfg)
-        self.agent.cfg.clear()
-        self.agent.cfg.update(prev_cfg)
-        self.mine()
-        self.emit({"type": "state", "state": self.state()})
 
     @contextlib.contextmanager
     def _scoped_retry_policy(self, *, is_gateway: bool, has_next_candidate: bool) -> Iterator[None]:
@@ -1741,7 +1707,7 @@ class Controller:
         try:
             if plan is None:
                 with self._scoped_retry_policy(is_gateway=is_gateway, has_next_candidate=False):
-                    status, summary = _exec_attempt(img_parts)
+                    status, summary = self.agent.submit(text, img_parts, clear_cancel=False, on_cancel=stopped)
             else:
                 primary, fallbacks, cooldown_s, _was_deg = plan
                 candidates, probing_primary = self._ordered_candidates(primary, fallbacks, time.time())
@@ -1805,53 +1771,6 @@ class Controller:
                     )
                     with self.lock:
                         self._said = ""
-            if status == "stopped_refusal" and not self.stopping and not self.agent._cancel.is_set():
-                prev_profile = str(self.agent.cfg.get("profile_name") or "").strip()
-                rf_profile = self._refusal_fallback_profile(prev_profile)
-                if rf_profile:
-                    prev_cfg = copy.deepcopy(self.agent.cfg)
-                    try:
-                        prev_disk_cfg: dict[str, Any] | None = json.loads(
-                            osutil.read_text(self.dir / "config.json")
-                        )
-                    except Exception:  # noqa: BLE001
-                        prev_disk_cfg = None
-                    with self.lock:
-                        self._said = ""
-                    try:
-                        self._apply_profile_by_name(rf_profile)
-                        with self._scoped_retry_policy(is_gateway=is_gateway, has_next_candidate=False):
-                            status, summary = _exec_attempt(img_parts)
-                    except (Cancelled, KeyboardInterrupt, SessionBusy):
-                        raise
-                    except Exception as exc:  # noqa: BLE001
-                        status, summary = "error", repr(exc)
-                    finally:
-                        if prev_profile and prev_profile != rf_profile:
-                            try:
-                                self._apply_profile_by_name(prev_profile)
-                            except Exception:  # noqa: BLE001
-                                try:
-                                    self._restore_session_config(prev_cfg, prev_disk_cfg)
-                                except Exception:  # noqa: BLE001
-                                    pass
-                        elif not prev_profile:
-                            try:
-                                self._restore_session_config(prev_cfg, prev_disk_cfg)
-                            except Exception:  # noqa: BLE001
-                                pass
-                    if status in ("replied", "done"):
-                        primary_label = prev_profile or "primary"
-                        failover_notice = i18n.format_refusal_fallback_notice(primary_label, rf_profile)
-                        failover_info = {"kind": "refusal_fallback", "primary": primary_label, "fallback": rf_profile}
-                        self.emit({
-                            "type": "model_failover",
-                            "kind": "refusal_fallback",
-                            "primary": primary_label,
-                            "fallback": rf_profile,
-                            "reason": "stopped_refusal",
-                            "notice": failover_notice,
-                        })
         except (Cancelled, KeyboardInterrupt):
             self._said = ""
             pending = self.agent.take_pending()

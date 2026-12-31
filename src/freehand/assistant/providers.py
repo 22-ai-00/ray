@@ -759,7 +759,6 @@ def _default_data() -> dict[str, Any]:
         "active": "",
         "fallbacks": [],
         "fallback_cooldown_seconds": DEFAULT_FALLBACK_COOLDOWN_SECONDS,
-        "refusal_fallback": "",
         "profiles": {},
     }
 
@@ -959,13 +958,10 @@ class ProviderStore:
         active = str(raw.get("active") or "")
         fallbacks = _normalize_fallbacks(raw.get("fallbacks"), profiles)
         cooldown = _parse_cooldown(raw.get("fallback_cooldown_seconds"), DEFAULT_FALLBACK_COOLDOWN_SECONDS)
-        raw_rf = str(raw.get("refusal_fallback") or "").strip()
-        refusal_fallback = raw_rf if (raw_rf and isinstance(profiles.get(raw_rf), dict)) else ""
         return {
             "active": active,
             "fallbacks": fallbacks,
             "fallback_cooldown_seconds": cooldown,
-            "refusal_fallback": refusal_fallback,
             "profiles": dict(profiles),
         }
 
@@ -1127,8 +1123,6 @@ class ProviderStore:
                 data["active"] = ""
             if isinstance(data.get("fallbacks"), list):
                 data["fallbacks"] = [f for f in data["fallbacks"] if f != prof_name]
-            if data.get("refusal_fallback") == prof_name:
-                data["refusal_fallback"] = ""
             self._save(data)
         if isinstance(removed, dict) and removed.get("api_key") and removed.get("api_key_env"):
             _sync_key_to_auth(str(removed["api_key_env"]), None)
@@ -1179,22 +1173,7 @@ class ProviderStore:
                     data.get("fallback_cooldown_seconds"),
                     DEFAULT_FALLBACK_COOLDOWN_SECONDS,
                 ),
-                "refusal_fallback": str(data.get("refusal_fallback") or ""),
             }
-
-    def set_refusal_fallback(self, name: str | None) -> dict[str, Any]:
-        with self._lock:
-            data = self._load()
-            raw_name = str(name or "").strip()
-            if not raw_name:
-                data["refusal_fallback"] = ""
-            else:
-                prof_name = _normalize_name(raw_name)
-                if not isinstance((data.get("profiles") or {}).get(prof_name), dict):
-                    raise ProviderNotFoundError(f"No provider profile named {prof_name!r}.")
-                data["refusal_fallback"] = prof_name
-            self._save(data)
-            return self.get_fallback_config()
 
     def set_fallbacks(
         self,
@@ -1340,7 +1319,6 @@ def readonly_summary(path: Path | None = None, *, home_root: Path | None = None)
             "active": "",
             "fallbacks": [],
             "fallback_cooldown_seconds": DEFAULT_FALLBACK_COOLDOWN_SECONDS,
-            "refusal_fallback": "",
             "count": 0,
             "profiles": [],
         }
@@ -1353,7 +1331,6 @@ def readonly_summary(path: Path | None = None, *, home_root: Path | None = None)
             "active": "",
             "fallbacks": [],
             "fallback_cooldown_seconds": DEFAULT_FALLBACK_COOLDOWN_SECONDS,
-            "refusal_fallback": "",
             "count": 0,
             "profiles": [],
         }
@@ -1364,7 +1341,6 @@ def readonly_summary(path: Path | None = None, *, home_root: Path | None = None)
             "active": "",
             "fallbacks": [],
             "fallback_cooldown_seconds": DEFAULT_FALLBACK_COOLDOWN_SECONDS,
-            "refusal_fallback": "",
             "count": 0,
             "profiles": [],
         }
@@ -1372,8 +1348,6 @@ def readonly_summary(path: Path | None = None, *, home_root: Path | None = None)
     profiles_raw = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
     fallbacks = _normalize_fallbacks(raw.get("fallbacks"), profiles_raw)
     cooldown = _parse_cooldown(raw.get("fallback_cooldown_seconds"), DEFAULT_FALLBACK_COOLDOWN_SECONDS)
-    raw_rf = str(raw.get("refusal_fallback") or "").strip()
-    refusal_fallback = raw_rf if (raw_rf and isinstance(profiles_raw.get(raw_rf), dict)) else ""
     profiles = [
         _redact_profile(str(k), v, active, fallbacks)
         for k, v in sorted(profiles_raw.items())
@@ -1385,7 +1359,6 @@ def readonly_summary(path: Path | None = None, *, home_root: Path | None = None)
         "active": active,
         "fallbacks": fallbacks,
         "fallback_cooldown_seconds": cooldown,
-        "refusal_fallback": refusal_fallback,
         "count": len(profiles),
         "profiles": profiles,
     }
