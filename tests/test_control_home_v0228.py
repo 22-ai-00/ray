@@ -634,3 +634,71 @@ def test_side_exchange_helper_handles_broken_agent_safely(tmp_path):
         assert ctrl._pending_side_notes == []
     finally:
         ctrl.close()
+
+
+def test_await_turn_reply_semantics_and_cleanup():
+    import threading
+    from freehand.control import await_turn_reply
+
+    class _FakeCtrl:
+        def __init__(self, events=None, *, busy=True, raise_on_send=False):
+            self.lock = threading.RLock()
+            self.listeners = []
+            self.busy = busy
+            self._events = list(events or ())
+            self._raise_on_send = raise_on_send
+            self.sent_kwargs = None
+
+        def send(self, prompt, **kwargs):
+            self.sent_kwargs = {"prompt": prompt, **kwargs}
+            if self._raise_on_send:
+                raise RuntimeError("send failed")
+            for ev in self._events:
+                with self.lock:
+                    for fn in list(self.listeners):
+                        fn(ev)
+
+    # 1. Multi-step turn returns final step text, status, and turn_end event, and detaches listener.
+    c1 = _FakeCtrl([
+        {"type": "user", "source": "s1"},
+        {"type": "text", "delta": "draft "},
+        {"type": "model_call"},
+        {"type": "text", "delta": "final "},
+        {"type": "text", "delta": "answer"},
+        {"type": "turn_end", "source": "s1", "status": "replied", "summary": "ignored", "failover_notice": "n"},
+    ])
+    r1 = await_turn_reply(c1, "hi", source="s1", mode="queue", origin={"platform": "feishu", "chat_id": "c"})
+    assert r1.status == "replied"
+    assert r1.reply == "final answer"
+    assert r1.turn_end is not None and r1.turn_end["failover_notice"] == "n"
+    assert c1.sent_kwargs == {"prompt": "hi", "mode": "queue", "source": "s1",
+                              "origin": {"platform": "feishu", "chat_id": "c"}}
+    assert c1.listeners == []
+
+    # 2. Fallback to turn_end summary when no text was emitted.
+    c2 = _FakeCtrl([
+        {"type": "user", "source": "s2"},
+        {"type": "turn_end", "source": "s2", "status": "done", "summary": "summary-only"},
+    ])
+    r2 = await_turn_reply(c2, "run", source="s2")
+    assert r2.status == "done" and r2.reply == "summary-only" and r2.summary == "summary-only"
+    assert c2.listeners == []
+
+    # 3. Idle breaks cleanly and detaches listener.
+    c3 = _FakeCtrl([{"type": "idle"}])
+    r3 = await_turn_reply(c3, "run", source="s3")
+    assert r3.status == "" and r3.reply == "" and r3.turn_end is None
+    assert c3.listeners == []
+
+    # 4. stop_check and timeout_s break cleanly and detach listener.
+    c4 = _FakeCtrl([], busy=True)
+    r4 = await_turn_reply(c4, "run", source="s4", stop_check=lambda: True)
+    assert r4.status == "" and r4.turn_end is None and c4.listeners == []
+    r5 = await_turn_reply(c4, "run", source="s5", timeout_s=0.05, poll_timeout_s=0.05)
+    assert r5.status == "" and r5.turn_end is None and c4.listeners == []
+
+    # 5. Exception in controller.send() still detaches listener.
+    c6 = _FakeCtrl(raise_on_send=True)
+    with pytest.raises(RuntimeError, match="send failed"):
+        await_turn_reply(c6, "run", source="s6")
+    assert c6.listeners == []

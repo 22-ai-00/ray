@@ -507,75 +507,6 @@ def test_is_natural_interrupt_request_precision():
         assert triage.is_natural_interrupt_request(phrase) is False, f"expected False for {phrase!r}"
 
 
-def test_build_proactive_checkin_message_bilingual_and_redacted(monkeypatch):
-    secret = _synth_token()
-    banned = ("跟你说一声", "还在推进（约", "已做 ", "已跑 ", "这一步已跑", "Quick heads-up", "step(s) in")
-
-    monkeypatch.setenv("RAY_LANG", "zh")
-    zh_retry = triage.build_proactive_checkin_message(
-        f"升级网关 {secret}",
-        elapsed_s=195.0,
-        retrying=True,
-        doing="Check if ZSpace mounted",
-        tool_name="bash",
-        tool_count=4,
-    )
-    zh_first = triage.build_proactive_checkin_message(
-        "帮我装 rclone 配极空间同步",
-        elapsed_s=185.0,
-        step_elapsed_s=25.0,
-        doing="Install rclone package",
-        tool_name="bash",
-        tool_count=4,
-    )
-    zh_second = triage.build_proactive_checkin_message(
-        "帮我装 rclone 配极空间同步",
-        elapsed_s=220.0,
-        step_elapsed_s=20.0,
-        doing="Install rclone package",
-        tool_count=5,
-        checkin_index=2,
-    )
-    zh_stalled = triage.build_proactive_checkin_message(
-        "跑回归测试",
-        elapsed_s=620.0,
-        step_elapsed_s=190.0,
-    )
-    assert "重试" in zh_retry
-    assert zh_first != zh_retry and zh_second != zh_first and zh_second != zh_retry
-    assert zh_stalled == zh_second
-    for text in (zh_retry, zh_first, zh_second, zh_stalled):
-        assert secret not in text
-        assert "升级网关" not in text and "rclone" not in text and "跑回归测试" not in text
-        assert "Check if ZSpace" not in text and "Install rclone" not in text and "bash" not in text
-        assert "约 " not in text
-        assert not any(tok in text for tok in banned)
-
-    monkeypatch.setenv("RAY_LANG", "en")
-    en_retry = triage.build_proactive_checkin_message(
-        "deploy checks", elapsed_s=190.0, retrying=True, doing="git status"
-    )
-    en_first = triage.build_proactive_checkin_message(
-        "audit logs", elapsed_s=185.0, step_elapsed_s=22.0, tool_name="bash", tool_count=3
-    )
-    en_second = triage.build_proactive_checkin_message(
-        "audit logs", elapsed_s=650.0, step_elapsed_s=190.0, tool_name="bash", tool_count=6, checkin_index=2
-    )
-    assert "retrying" in en_retry.lower()
-    assert en_first != en_retry and en_second != en_first and en_second != en_retry
-    for text in (en_retry, en_first, en_second):
-        assert "deploy checks" not in text and "audit logs" not in text
-        assert "git status" not in text and "bash" not in text
-        assert "~" not in text
-        assert not any(tok in text for tok in banned)
-
-    # Explicit lang overrides RAY_LANG.
-    forced_zh = triage.build_proactive_checkin_message("audit logs", elapsed_s=185.0, lang="zh")
-    assert forced_zh == zh_first
-    forced_en = triage.build_proactive_checkin_message("整理周报", elapsed_s=185.0, lang="en")
-    assert forced_en == en_first
-
-
 def test_generate_proactive_checkin_message_llm_persona_and_filters(tmp_path, monkeypatch):
     root = tmp_path / "ci-home"
     root.mkdir()
@@ -702,28 +633,15 @@ def test_generate_proactive_checkin_message_llm_persona_and_filters(tmp_path, mo
             ctrl_r, "配置自动备份", lang="zh", runner=lambda _p, v=variant: v
         ) == "", f"expected '' for SKIP variant {variant!r}"
 
-    # 3. Post-filter rejections stay silent ("") instead of sending a canned fallback template.
-    bad_zh_outputs = (
+    # 3. Empty/think-only/out-of-bounds/secret-bearing outputs stay silent ("").
+    bad_outputs = (
         "",
         "   ",
         "<think>只有思考没有正文</think>",
         "好" * 165,
-        "跟你说一声，这边还在处理。",
-        "还在推进（约 3 分钟），稍等。",
-        "已做 4 步，马上好。",
-        "这一步已跑 2 分钟，继续盯着。",
-        "「帮我配置极空间和云盘的增量同步任务」还在处理中。",
-        "还在忙帮我配置极空间和云盘的增量同步任务这件事，弄完发你。",
-        "正在 Check if ZSpace...，稍等一会儿。",
-        "正在跑 Install rclone...，弄好马上发你。",
-        "正在跑 pytest -q tests/test_a.py，稍等。",
-        "正在处理 Check if ZSpace 挂载状态，弄好发你。",
-        "正在跑 ZSpace mount 检查，稍等一会儿。",
-        "Still working on it right now.",
         f"正在用 {fake_key} 调用接口，稍等。",
-        '{"route":"quick_reply","reply":"正在处理"}',
     )
-    for bad in bad_zh_outputs:
+    for bad in bad_outputs:
         res = triage.generate_proactive_checkin_message(
             ctrl_r,
             "帮我配置极空间和云盘的增量同步任务",
@@ -733,23 +651,15 @@ def test_generate_proactive_checkin_message_llm_persona_and_filters(tmp_path, mo
         )
         assert res == "", f"expected '' for {bad!r}, got {res!r}"
 
-    bad_en_outputs = (
-        "Quick heads-up — still moving along.",
-        "2 step(s) in, still running.",
-        'Still working on "Please configure automated nightly backups to remote storage".',
-        "Still trying to configure automated nightly backups to remote right now.",
-        "正在帮你处理，弄好马上发你。",
-        'Still running "Install rclone package for sync" — almost done.',
-    )
-    for bad in bad_en_outputs:
-        res = triage.generate_proactive_checkin_message(
-            ctrl_r,
-            "Please configure automated nightly backups to remote storage",
-            doing="Install rclone package for sync",
-            lang="en",
-            runner=lambda _p, b=bad: b,
-        )
-        assert res == "", f"expected '' for {bad!r}, got {res!r}"
+    # 3a. Natural 1-sentence progress syncs pass straight through without regex censorship.
+    natural_zh = "正在跑 pytest 检查改动，稍等一会儿。"
+    assert triage.generate_proactive_checkin_message(
+        ctrl_r, "检查改动", lang="zh", runner=lambda _p: natural_zh
+    ) == natural_zh
+    natural_en = "Quick heads-up — still verifying the backup script."
+    assert triage.generate_proactive_checkin_message(
+        ctrl_r, "verify backup script", lang="en", runner=lambda _p: natural_en
+    ) == natural_en
 
     # 3b. Unavailable client (agent=None, no profile/model) returns "".
     assert triage.generate_proactive_checkin_message(

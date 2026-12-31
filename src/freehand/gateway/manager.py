@@ -21,7 +21,7 @@ from freehand.assistant import home as assistant_home
 from freehand.assistant import i18n
 from freehand.assistant import providers as asst_providers
 from freehand.assistant import recall
-from freehand.control import IMAGES_MAX, ControlError, Controller
+from freehand.control import IMAGES_MAX, ControlError, Controller, await_turn_reply
 from freehand.gateway import commands, triage
 from freehand.gateway.adapters.dingtalk import DingTalkAdapter
 from freehand.gateway.adapters.discord import DiscordAdapter
@@ -1185,12 +1185,6 @@ class _DeliveryStream:
                     if isinstance(self.adapter, LocalAdapter):
                         self.adapter.notify_done(self.chat_id)
                     _reset_turn_state()
-                    if (
-                        not self.controller.busy
-                        and self.inbox.empty()
-                        and self.manager._has_busy_bursts_for_chat(self.adapter.platform, self.chat_id)
-                    ):
-                        break
                 elif kind == "idle":
                     self._retrying = False
                     if self.controller.busy or not self.inbox.empty():
@@ -1210,8 +1204,6 @@ class _DeliveryStream:
             self.manager._drop_delivery(self.key, self)
             if isinstance(self.adapter, LocalAdapter):
                 self.adapter.notify_done(self.chat_id)
-            if not self._closed and not self.manager._closed and not getattr(self.controller, "busy", False):
-                self.manager._flush_busy_bursts_for_chat(self.adapter.platform, self.chat_id)
 
 
 class GatewayManager:
@@ -1242,8 +1234,6 @@ class GatewayManager:
         self._burst_lock = threading.RLock()
         self._burst_pending: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._burst_gen = 0
-        self._busy_bursts: dict[tuple[str, str, str], dict[str, Any]] = {}
-        self._busy_burst_gen = 0
         self._deliveries: dict[tuple[str, str, str], _DeliveryStream] = {}
         self._triage_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self._managed_specs: dict[str, str] = {}
@@ -1320,29 +1310,6 @@ class GatewayManager:
                 if timer is not None:
                     timer.cancel()
             return entry
-
-    def _cancel_busy_burst(self, burst_key: tuple[str, str, str]) -> dict[str, Any] | None:
-        with self._burst_lock:
-            entry = self._busy_bursts.pop(burst_key, None)
-            if entry is not None:
-                timer = entry.get("timer")
-                if timer is not None:
-                    timer.cancel()
-            return entry
-
-    def _cancel_busy_bursts_for_chat(self, platform: str, chat_id: str) -> None:
-        with self._burst_lock:
-            keys = [k for k in self._busy_bursts if k[0] == platform and k[1] == chat_id]
-            for key in keys:
-                entry = self._busy_bursts.pop(key, None)
-                if entry is not None:
-                    timer = entry.get("timer")
-                    if timer is not None:
-                        timer.cancel()
-
-    def _has_busy_bursts_for_chat(self, platform: str, chat_id: str) -> bool:
-        with self._burst_lock:
-            return any(k[0] == platform and k[1] == chat_id for k in self._busy_bursts)
 
     def _active_workers_snapshot(self, *, limit: int = 6) -> list[dict[str, Any]]:
         wm = getattr(self.hub, "workers", None)
@@ -1586,79 +1553,32 @@ class GatewayManager:
 
     def _on_secret_card_saved(self, receipt: dict[str, Any]) -> None:
         """Enqueue a strictly redacted continuation wakeup into the canonical session."""
-        from freehand.control import ControlError
-
         if self._closed:
             return
         platform = str(receipt.get("platform") or "feishu")
         chat_id = str(receipt.get("chat_id") or "")
         prompt = self._format_secret_saved_prompt(receipt)
         source = f"secret-card:{uuid.uuid4().hex[:10]}"
-        canonical: Controller | None = None
-        inbox: queue.Queue[dict[str, Any]] = queue.Queue()
-        listener_attached = False
         try:
             canonical = self.hub.ensure_assistant_session()
-            with canonical.lock:
-                canonical.listeners.append(inbox.put)
-                listener_attached = True
-            canonical.send(
+            result = await_turn_reply(
+                canonical,
                 prompt,
-                mode="queue",
                 source=source,
+                mode="queue",
                 origin={"platform": platform, "chat_id": chat_id, "reply_to": ""},
+                stop_check=lambda: self._closed or bool(getattr(canonical, "closed", False)),
             )
-            active = False
-            step_text = ""
-            last_text = ""
-            turn_status = ""
-            turn_summary = ""
-            failover_notice = ""
-            while not self._closed and not getattr(canonical, "closed", False):
-                try:
-                    ev = inbox.get(timeout=0.5)
-                except queue.Empty:
-                    if not active and not canonical.busy and inbox.empty():
-                        break
-                    continue
-                kind = ev.get("type")
-                if kind == "user" and ev.get("source") == source:
-                    active = True
-                    step_text = ""
-                    last_text = ""
-                elif active and kind == "model_call":
-                    if step_text.strip():
-                        last_text = step_text
-                    step_text = ""
-                elif active and kind == "text":
-                    step_text += str(ev.get("delta") or "")
-                elif kind == "turn_end" and (ev.get("source") == source or active):
-                    turn_status = str(ev.get("status") or "")
-                    turn_summary = str(ev.get("summary") or "")
-                    failover_notice = _resolve_failover_notice(ev)
-                    if step_text.strip():
-                        last_text = step_text
-                        step_text = ""
-                    break
-                elif kind == "idle" and not active:
-                    break
-                elif kind == "idle" and active:
-                    break
-
-            if self._closed or turn_status not in ("replied", "done"):
+            if self._closed or result.status not in ("replied", "done"):
                 return
-            reply_text = (step_text.strip() or last_text.strip() or turn_summary.strip())
+            failover_notice = _resolve_failover_notice(result.turn_end) if result.turn_end else ""
+            reply_text = result.reply
             if failover_notice:
                 reply_text = f"{failover_notice}\n\n{reply_text}" if reply_text else failover_notice
             if platform and chat_id and reply_text:
                 self.deliver_proactive(platform, chat_id, reply_text, controller=canonical)
         except (ControlError, Exception):  # noqa: BLE001
             pass
-        finally:
-            if listener_attached and canonical is not None:
-                with canonical.lock:
-                    if inbox.put in canonical.listeners:
-                        canonical.listeners.remove(inbox.put)
 
     def handle_stop_turn_action(
         self,
@@ -1708,7 +1628,6 @@ class GatewayManager:
         if not callable(stop_fn):
             return {"ok": False, "authorized": True, "stopped": False, "reason": "unsupported"}
         stop_fn()
-        self._cancel_busy_bursts_for_chat(clean_plat, clean_chat)
         return {"ok": True, "authorized": True, "stopped": True}
 
     def _bind_adapter_hooks(self, platform: str, adapter: PlatformAdapter) -> None:
@@ -1889,9 +1808,8 @@ class GatewayManager:
             deliveries = list(self._deliveries.values())
             self._deliveries.clear()
         with self._burst_lock:
-            pending = list(self._burst_pending.values()) + list(self._busy_bursts.values())
+            pending = list(self._burst_pending.values())
             self._burst_pending.clear()
-            self._busy_bursts.clear()
         for entry in pending:
             timer = entry.get("timer")
             if timer is not None:
@@ -2084,10 +2002,6 @@ class GatewayManager:
                     st.record_side_interaction()
             cmd_burst_key = (msg.platform, msg.chat_id, msg.sender_id)
             self._cancel_burst(cmd_burst_key)
-            self._cancel_busy_burst(cmd_burst_key)
-            raw_cmd = (msg.text or "").strip()
-            if raw_cmd and raw_cmd.split(None, 1)[0].lower().split("@", 1)[0] == "/stop":
-                self._cancel_busy_bursts_for_chat(msg.platform, msg.chat_id)
             self._send_reply(adapter, msg, cmd_reply)
             return {"status": "command", "reply": cmd_reply, "async": False}
 
@@ -2168,18 +2082,8 @@ class GatewayManager:
                     return {"status": "coalescing", "session_id": controller.dir.name, "async": True}
 
         prev = None if is_peer_bot else self._cancel_burst(burst_key)
-        prev_busy = (
-            None
-            if (is_peer_bot or bool(getattr(controller, "busy", False)))
-            else self._cancel_busy_burst(burst_key)
-        )
-        prefix_texts: list[str] = []
         if prev and prev.get("texts"):
-            prefix_texts.extend(prev["texts"])
-        if prev_busy and prev_busy.get("texts"):
-            prefix_texts.extend(prev_busy["texts"])
-        if prefix_texts:
-            prefix = "\n".join(prefix_texts)
+            prefix = "\n".join(prev["texts"])
             raw_text = f"{prefix}\n{raw_text}" if raw_text else prefix
             text = f"{prefix}\n\n{text}" if file_notes else raw_text
 
@@ -2213,56 +2117,6 @@ class GatewayManager:
             file_notes=[],
             is_group_member=bool(entry.get("is_group_member", False)),
         )
-
-    def _flush_busy_burst(self, burst_key: tuple[str, str, str], expected_gen: int) -> None:
-        with self._burst_lock:
-            if self._closed:
-                return
-            entry = self._busy_bursts.get(burst_key)
-            if entry is None or entry.get("gen") != expected_gen:
-                return
-            self._busy_bursts.pop(burst_key, None)
-        merged_text = "\n".join(entry["texts"])
-        self._dispatch_inbound(
-            entry["controller"],
-            entry["adapter"],
-            entry["latest_msg"],
-            merged_text,
-            raw_text=merged_text,
-            images=[],
-            file_notes=[],
-            from_busy_burst=True,
-            is_group_member=bool(entry.get("is_group_member", False)),
-        )
-
-    def _flush_busy_bursts_for_chat(self, platform: str, chat_id: str) -> None:
-        entries: list[dict[str, Any]] = []
-        with self._burst_lock:
-            if self._closed:
-                return
-            keys = [k for k in self._busy_bursts if k[0] == platform and k[1] == chat_id]
-            for key in keys:
-                entry = self._busy_bursts.pop(key, None)
-                if entry is not None:
-                    timer = entry.get("timer")
-                    if timer is not None:
-                        timer.cancel()
-                    entries.append(entry)
-        for entry in entries:
-            if self._closed:
-                return
-            merged_text = "\n".join(entry["texts"])
-            self._dispatch_inbound(
-                entry["controller"],
-                entry["adapter"],
-                entry["latest_msg"],
-                merged_text,
-                raw_text=merged_text,
-                images=[],
-                file_notes=[],
-                from_busy_burst=True,
-                is_group_member=bool(entry.get("is_group_member", False)),
-            )
 
     def _ensure_delivery_stream(
         self,
@@ -2676,7 +2530,6 @@ class GatewayManager:
             if route == "interrupt" and not is_non_owner:
                 burst_key = (msg.platform, msg.chat_id, msg.sender_id)
                 self._cancel_burst(burst_key)
-                self._cancel_busy_burst(burst_key)
                 stop_fn = getattr(controller, "interrupt", None) or getattr(controller, "abort", None)
                 if callable(stop_fn):
                     try:
@@ -2910,11 +2763,9 @@ class GatewayManager:
         raw_text: str,
         images: list[tuple[str, bytes]],
         file_notes: list[str],
-        from_busy_burst: bool = False,
         is_group_member: bool = False,
     ) -> dict[str, Any]:
         key = (controller.dir.name, msg.platform, msg.chat_id)
-        burst_key = (msg.platform, msg.chat_id, msg.sender_id)
         with self._lock:
             existing_stream = self._deliveries.get(key)
         is_busy = bool(getattr(controller, "busy", False))
@@ -2933,8 +2784,6 @@ class GatewayManager:
         if is_busy and not is_non_owner and existing_stream is not None:
             existing_stream.record_side_interaction()
         is_natural_interrupt = not is_non_owner and triage.is_natural_interrupt_request(raw_text)
-        if is_natural_interrupt and not from_busy_burst:
-            self._cancel_busy_burst(burst_key)
         is_fast_human_busy = (
             not is_non_owner
             and (
@@ -2956,56 +2805,6 @@ class GatewayManager:
                 or is_fast_human_busy
             )
         )
-        if should_triage and not from_busy_burst:
-            eff_debounce = self._resolve_debounce_s(msg.platform)
-            busy_window = min(eff_debounce, _DEFAULT_DEBOUNCE_S) if eff_debounce > 0.0 else 0.0
-            can_busy_coalesce = (
-                busy_window > 0.0
-                and not is_peer_bot
-                and not images
-                and not file_notes
-                and len(raw_text) < _DEBOUNCE_MAX_TEXT_LEN
-                and not is_natural_interrupt
-                and not self._closed
-            )
-            if can_busy_coalesce:
-                with self._burst_lock:
-                    if not self._closed:
-                        entry = self._busy_bursts.get(burst_key)
-                        if entry is not None:
-                            old_timer = entry.get("timer")
-                            if old_timer is not None:
-                                old_timer.cancel()
-                            entry["texts"].append(raw_text)
-                            entry["latest_msg"] = msg
-                            entry["controller"] = controller
-                            entry["adapter"] = adapter
-                            entry["is_group_member"] = is_group_member
-                        else:
-                            entry = {
-                                "texts": [raw_text],
-                                "latest_msg": msg,
-                                "controller": controller,
-                                "adapter": adapter,
-                                "is_group_member": is_group_member,
-                                "timer": None,
-                                "gen": 0,
-                            }
-                            self._busy_bursts[burst_key] = entry
-                        self._busy_burst_gen += 1
-                        gen = self._busy_burst_gen
-                        entry["gen"] = gen
-                        timer = threading.Timer(busy_window, self._flush_busy_burst, args=(burst_key, gen))
-                        timer.daemon = True
-                        entry["timer"] = timer
-                        timer.start()
-                        return {"status": "coalescing", "session_id": controller.dir.name, "async": True}
-        if not from_busy_burst and not is_peer_bot and not is_natural_interrupt:
-            prev_busy = self._cancel_busy_burst(burst_key)
-            if prev_busy and prev_busy.get("texts"):
-                prefix = "\n".join(prev_busy["texts"])
-                raw_text = f"{prefix}\n{raw_text}" if raw_text else prefix
-                text = f"{prefix}\n\n{text}" if file_notes else raw_text
 
         if should_triage:
             reacted_ok, thinking_emoji, thinking_rid = self._add_thinking_reaction(

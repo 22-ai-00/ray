@@ -664,81 +664,11 @@ _CHECKIN_OUTER_QUOTES = (
     ("『", "』"),
     ("`", "`"),
 )
-_QUOTED_SPAN_RE = re.compile(r'「([^「」]+)」|『([^『』]+)』|“([^“”]+)”|"([^"]+)"')
-_CHECKIN_BOILERPLATE_RE = re.compile(
-    r"(?:"
-    r"跟你说一声"
-    r"|还在推进\s*[（(]\s*约"
-    r"|还在跑\s*[（(]\s*约"
-    r"|还在整理分析中\s*[（(]\s*约"
-    r"|已(?:做|跑|执行)\s*\d+\s*步"
-    r"|这一步已(?:跑|运行|执行)"
-    r"|约\s*\d+\s*(?:分(?:\s*\d+\s*秒)?|分钟|秒)"
-    r"|quick\s+heads-?up"
-    r"|\b\d+\s*step(?:\(s\)|s)?\s+in\b"
-    r"|this\s+step\s+has\s+taken\s+~?\d+"
-    r")",
-    re.IGNORECASE,
-)
-_RAW_INTERNAL_TOOL_RE = re.compile(r"\b(?:apply_patch|view_image|request_user_input)\b", re.IGNORECASE)
-_RAW_CLI_FLAG_RE = re.compile(r"(?:^|\s)--?[A-Za-z][A-Za-z0-9_-]*(?:\s|$)")
-_TRUNCATED_ASCII_RE = re.compile(r"[A-Za-z0-9_./-]\s*(?:\.\.\.|…)")
-_THREE_EN_WORDS_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_.-]*(?:\s+[A-Za-z][A-Za-z0-9_.-]*){2,}\b")
-_EN_CMD_VERB_ARG_RE = re.compile(
-    r"\b(?:check|install|run|set|setup|configure|build|deploy|verify|inspect|sync|"
-    r"upload|download|fetch|clone|pull|push|test|read|write|edit|update|create|delete|"
-    r"remove|list|search|find|open|start|stop|restart|fix|debug|git|pytest|pip|uv|"
-    r"npm|curl|docker|bash|sh|ssh|scp|rsync|ls|cat|grep|rg|sed|awk)"
-    r"\s+[A-Za-z0-9_./-]+",
-    re.IGNORECASE,
-)
-_ASCII_TWO_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*\s+[A-Za-z][A-Za-z0-9_.-]*")
-_JSON_BRACE_RE = re.compile(r"\{[^{}]{0,200}\}")
-
-
 def _resolve_checkin_zh(active_turn_text: str, lang: str = "") -> bool:
     norm_lang = i18n._normalize_override(lang) if lang else None
     if norm_lang in i18n.SUPPORTED_LANGUAGES:
         return norm_lang == "zh"
     return _prefer_zh(active_turn_text)
-
-
-def build_proactive_checkin_message(
-    active_turn_text: str,
-    *,
-    elapsed_s: float = 0.0,
-    step_elapsed_s: float = 0.0,
-    tool_name: str = "",
-    doing: str = "",
-    retrying: bool = False,
-    tool_count: int = 0,
-    lang: str = "",
-    checkin_index: int = 1,
-) -> str:
-    """Build one concise, natural fallback check-in without echoing prompts, tools, or exact timers."""
-    del tool_name, doing, tool_count
-    zh = _resolve_checkin_zh(active_turn_text, lang=lang)
-    is_second_or_stalled = (
-        int(checkin_index or 1) >= 2
-        or float(step_elapsed_s or 0.0) >= 180.0
-        or float(elapsed_s or 0.0) >= 600.0
-    )
-
-    if zh:
-        if retrying:
-            return "接口刚抖了一下，正在重试，稍等一会儿，弄好马上发你。"
-        if is_second_or_stalled:
-            return "这一步比预期慢了点，还在盯着跑，有进展第一时间跟你说。"
-        return "这边还在继续处理，稍微花点时间，弄完马上发你。"
-
-    if retrying:
-        return "Hit a quick connection hiccup — retrying now, I'll send it over as soon as it's ready."
-    if is_second_or_stalled:
-        return (
-            "This part is taking a bit longer than usual — "
-            "still watching it run and I'll update you as soon as there's progress."
-        )
-    return "Still working on it — taking a little while, I'll send it over as soon as it's done."
 
 
 def _strip_checkin_wrappers(raw: str) -> str:
@@ -772,111 +702,6 @@ _CHECKIN_SKIP_RE = re.compile(
 
 def _is_checkin_skip(cleaned: str) -> bool:
     return bool(cleaned and _CHECKIN_SKIP_RE.match(cleaned))
-
-
-def _echoes_active_turn(candidate: str, active_turn_text: str) -> bool:
-    turn_norm = " ".join(str(active_turn_text or "").split()).lower()
-    if not turn_norm:
-        return False
-    cand_norm = " ".join(str(candidate or "").split()).lower()
-    for match in _QUOTED_SPAN_RE.finditer(candidate):
-        span = next((g for g in match.groups() if g), "")
-        span_clean = " ".join(span.split()).strip(" ….。!！?？,，").lower()
-        if len(span_clean) >= 5 and span_clean in turn_norm:
-            return True
-    if _CJK_RE.search(turn_norm):
-        if len(turn_norm) >= 6 and turn_norm in cand_norm:
-            return True
-        if len(turn_norm) >= 12 and turn_norm[:12] in cand_norm:
-            return True
-        for i in range(0, max(0, len(turn_norm) - 13)):
-            if turn_norm[i : i + 14] in cand_norm:
-                return True
-        return False
-    if len(turn_norm) >= 12 and turn_norm in cand_norm:
-        return True
-    if len(turn_norm) >= 24 and turn_norm[:24] in cand_norm:
-        return True
-    turn_words = re.findall(r"[a-z0-9_'-]+", turn_norm)
-    cand_words_str = " ".join(re.findall(r"[a-z0-9_'-]+", cand_norm))
-    if 3 <= len(turn_words) <= 4:
-        phrase = " ".join(turn_words)
-        if phrase and phrase in cand_words_str:
-            return True
-    elif len(turn_words) >= 5:
-        for i in range(0, len(turn_words) - 4):
-            phrase = " ".join(turn_words[i : i + 5])
-            if phrase in cand_words_str:
-                return True
-    return False
-
-
-def _contains_raw_tool_paste(
-    candidate: str,
-    *,
-    zh: bool,
-    doing: str = "",
-    recent_steps: list[str] | None = None,
-) -> bool:
-    if _RAW_INTERNAL_TOOL_RE.search(candidate) or _RAW_CLI_FLAG_RE.search(candidate):
-        return True
-    raw_sources = [str(doing or "")] + [str(s or "") for s in (recent_steps or [])]
-    cand_low = candidate.lower()
-    if zh:
-        if _TRUNCATED_ASCII_RE.search(candidate):
-            return True
-        if _THREE_EN_WORDS_RE.search(candidate):
-            return True
-        if _EN_CMD_VERB_ARG_RE.search(candidate):
-            return True
-        for src in raw_sources:
-            for m in _ASCII_TWO_WORD_RE.finditer(src):
-                phrase = " ".join(m.group(0).split()).lower()
-                if len(phrase) >= 5 and phrase in cand_low:
-                    return True
-        return False
-
-    norm_sources = [" ".join(s.split()).lower() for s in raw_sources if str(s or "").strip()]
-    for match in re.finditer(r"([A-Za-z0-9_./-](?:[A-Za-z0-9_./\s-]{4,}))(?:\.\.\.|…)", candidate):
-        frag = " ".join(match.group(1).split()).lower()
-        if len(frag) >= 6 and any(frag in src for src in norm_sources):
-            return True
-    for match in _QUOTED_SPAN_RE.finditer(candidate):
-        span = next((g for g in match.groups() if g), "")
-        span_clean = " ".join(span.split()).strip(" ….。").lower()
-        if len(span_clean) >= 12 and any(span_clean in src for src in norm_sources):
-            return True
-    return False
-
-
-def _sanitize_proactive_checkin_output(
-    raw: str,
-    *,
-    zh: bool,
-    active_turn_text: str = "",
-    doing: str = "",
-    recent_steps: list[str] | None = None,
-) -> str:
-    cleaned = _strip_checkin_wrappers(raw)
-    if not cleaned or len(cleaned) < _PROACTIVE_CHECKIN_MIN_CHARS or len(cleaned) > _PROACTIVE_CHECKIN_MAX_CHARS:
-        return ""
-    if cleaned.startswith("{") or cleaned.endswith("}") or '"route"' in cleaned.lower():
-        return ""
-    if _JSON_BRACE_RE.search(cleaned):
-        return ""
-    if asst_providers.redact_error_text(cleaned, limit=_PROACTIVE_CHECKIN_MAX_CHARS + 40) != cleaned:
-        return ""
-    if zh and not _CJK_RE.search(cleaned):
-        return ""
-    if not zh and _CJK_RE.search(cleaned):
-        return ""
-    if _CHECKIN_BOILERPLATE_RE.search(cleaned):
-        return ""
-    if _echoes_active_turn(cleaned, active_turn_text):
-        return ""
-    if _contains_raw_tool_paste(cleaned, zh=zh, doing=doing, recent_steps=recent_steps):
-        return ""
-    return cleaned
 
 
 def _build_proactive_checkin_prompts(
@@ -1011,16 +836,14 @@ def generate_proactive_checkin_message(
     )
 
     def _accept_or_skip(raw_reply: str) -> tuple[bool, str]:
-        if _is_checkin_skip(_strip_checkin_wrappers(raw_reply)):
+        cleaned = _strip_checkin_wrappers(raw_reply)
+        if _is_checkin_skip(cleaned):
             return True, ""
-        cleaned = _sanitize_proactive_checkin_output(
-            raw_reply,
-            zh=zh,
-            active_turn_text=active_turn_text,
-            doing=doing,
-            recent_steps=recent_steps,
-        )
-        return (True, cleaned) if cleaned else (False, "")
+        if not cleaned or len(cleaned) < _PROACTIVE_CHECKIN_MIN_CHARS or len(cleaned) > _PROACTIVE_CHECKIN_MAX_CHARS:
+            return False, ""
+        if asst_providers.redact_error_text(cleaned, limit=_PROACTIVE_CHECKIN_MAX_CHARS + 40) != cleaned:
+            return False, ""
+        return True, cleaned
 
     if runner is not None:
         reply_text, _reasoning, _kind = _invoke_single_text_call(

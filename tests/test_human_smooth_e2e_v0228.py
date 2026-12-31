@@ -518,12 +518,7 @@ def test_natural_interrupt_penetrates_coalescing_and_peer_bot_clamped(tmp_path, 
         ),
     )
     try:
-        # Buffer a short busy message first, then send natural interrupt -> zero delay, cancels buffer, no enqueue.
-        r1 = gw.handle_inbound(InboundMessage(
-            platform="feishu", chat_id="oc_dm", sender_id="ou_owner", is_dm=True,
-            text="顺便把标题改短", message_id="om_buf1",
-        ))
-        assert r1["status"] == "coalescing"
+        # Natural interrupt goes straight to busy triage with zero debounce delay and no enqueue.
         t0 = time.monotonic()
         r_stop = gw.handle_inbound(InboundMessage(
             platform="feishu", chat_id="oc_dm", sender_id="ou_owner", is_dm=True,
@@ -534,7 +529,6 @@ def test_natural_interrupt_penetrates_coalescing_and_peer_bot_clamped(tmp_path, 
         assert (time.monotonic() - t0) < 0.5
         assert ctrl.sent_calls == []
         assert len(ctrl.side_exchanges) == 1
-        assert gw._busy_bursts == {}
 
         # Peer bot trying "stop" must be clamped to defer/queue and NEVER interrupt.
         r_bot = gw.handle_inbound(InboundMessage(
@@ -551,73 +545,40 @@ def test_natural_interrupt_penetrates_coalescing_and_peer_bot_clamped(tmp_path, 
         gw.stop()
 
 
-def test_busy_burst_coalescing_early_flush_stop_cleanup_and_peer_isolation(tmp_path, monkeypatch):
+def test_busy_messages_bypass_debounce_and_stop_and_peer_work(tmp_path, monkeypatch):
     seen_texts: list[str] = []
 
     def _triage(_ctrl, text: str, **_kw):
         seen_texts.append(text)
-        return {"route": "quick_reply", "ack": "", "reply": "合并收到一条"}
+        return {"route": "quick_reply", "ack": "", "reply": f"收到：{text}"}
 
-    gw, ctrl, ad, stream, _h = _setup_gw(tmp_path, monkeypatch, lang="zh", debounce_s=0.18, triage_fn=_triage)
+    gw, _ctrl, ad, _stream, _h = _setup_gw(tmp_path, monkeypatch, lang="zh", debounce_s=0.18, triage_fn=_triage)
     try:
-        # 1. Rapid short bubbles while busy coalesce into ONE triage call and ONE reply.
-        for idx, body in enumerate(("第一条", "第二条", "第三条"), start=1):
+        # 1. Rapid short bubbles while busy bypass debounce and go straight to busy triage.
+        for idx, body in enumerate(("第一条", "第二条"), start=1):
             r = gw.handle_inbound(InboundMessage(
                 platform="feishu", chat_id="oc_dm", sender_id="ou_owner", is_dm=True,
                 text=body, message_id=f"om_bb{idx}",
             ))
-            assert r["status"] == "coalescing"
-            time.sleep(0.03)
-        wait_until(lambda: len(seen_texts) == 1 and len(ad.sent) == 1, timeout=3.0)
-        assert seen_texts[0] == "第一条\n第二条\n第三条"
-        assert ad.sent[0].reply_to == "om_bb3"
+            assert r["status"] == "triaging"
+        wait_until(lambda: len(seen_texts) == 2 and len(ad.sent) == 2, timeout=3.0)
+        assert set(seen_texts) == {"第一条", "第二条"}
 
-        # 2. Peer bot never enters busy coalescing.
+        # 2. Peer bot also goes straight to busy triage.
         r_bot = gw.handle_inbound(InboundMessage(
             platform="feishu", chat_id="oc_group", sender_id="ou_peer", is_dm=False,
             text="peer ping", mentioned_bot=True, is_bot=True, sender_name="PeerBot",
             message_id="om_bb_bot",
         ))
         assert r_bot["status"] == "triaging"
-        wait_until(lambda: len(seen_texts) == 2, timeout=3.0)
+        wait_until(lambda: len(seen_texts) == 3, timeout=3.0)
 
-        # 3. /stop cleanly cancels pending busy bursts.
-        r_s = gw.handle_inbound(InboundMessage(
-            platform="feishu", chat_id="oc_dm", sender_id="ou_owner", is_dm=True,
-            text="将被取消的补充", message_id="om_bb_cancel",
-        ))
-        assert r_s["status"] == "coalescing"
+        # 3. /stop continues to work cleanly while busy.
         r_cmd = gw.handle_inbound(InboundMessage(
             platform="feishu", chat_id="oc_dm", sender_id="ou_owner", is_dm=True,
             text="/stop", message_id="om_bb_stop",
         ))
         assert r_cmd["status"] == "command"
-        assert gw._busy_bursts == {}
-        time.sleep(0.25)
-        assert len(seen_texts) == 2
-
-        # 4. Foreground finishes BEFORE timer expires -> flushes immediately as idle turn.
-        gw._explicit_debounce_s = 1.2
-        r_e1 = gw.handle_inbound(InboundMessage(
-            platform="feishu", chat_id="oc_dm", sender_id="ou_owner", is_dm=True,
-            text="快收尾前半句", message_id="om_fl1",
-        ))
-        r_e2 = gw.handle_inbound(InboundMessage(
-            platform="feishu", chat_id="oc_dm", sender_id="ou_owner", is_dm=True,
-            text="快收尾后半句", message_id="om_fl2",
-        ))
-        assert r_e1["status"] == "coalescing" and r_e2["status"] == "coalescing"
-        ctrl.busy = False
-        ctrl.send_outcome = "started"
-        t0 = time.monotonic()
-        stream.inbox.put({"type": "turn_end", "status": "replied", "summary": "done"})
-        wait_until(lambda: len(ctrl.sent_calls) == 1, timeout=1.0)
-        assert (time.monotonic() - t0) < 0.8
-        assert "快收尾前半句\n快收尾后半句" in ctrl.sent_calls[0]["text"]
-        assert gw._busy_bursts == {}
-        # Wait for stream thread to exit before teardown.
-        if stream.thread is not None:
-            stream.thread.join(timeout=1.0)
     finally:
         gw.stop()
 

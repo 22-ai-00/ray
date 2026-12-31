@@ -14,7 +14,6 @@ import hmac
 import json
 import math
 import os
-import queue
 import re
 import secrets
 import sqlite3
@@ -684,36 +683,6 @@ def _parse_focus_expand_interval_s(state: dict[str, Any]) -> float:
 _LEADING_CHANNEL_TAG_RE = re.compile(r"^\[channel:[^\n\]]+\]\s*")
 _INTERNAL_EPISODE_SOURCE_PREFIXES = ("worker-handback", "schedule:", "reflection:", "secret-card:")
 _INTERNAL_USER_TEXT_PREFIXES = ("[worker-handback]", "[secret-card-saved]", "[harness]")
-_LEGACY_CLI_BIN_NAME = r"(?i:(?:ray|freehand(?:-wx)?)(?:\.exe)?)"
-_LEGACY_CLI_PY_NAME = r"(?i:python(?:w|\d+(?:\.\d+)*t?)?(?:\.exe)?)"
-_LEGACY_CLI_UNQUOTED_DIR = r"[A-Za-z0-9_@%+=:,./\\-]+[/\\]"
-_LEGACY_CLI_QUOTED_DIR = r"""'(?:[^'`\r\n]|'"'"')*[/\\]"""
-_LEGACY_CLI_PREFIX_PAT = (
-    rf"(?:(?:{_LEGACY_CLI_UNQUOTED_DIR})?{_LEGACY_CLI_BIN_NAME}"
-    rf"|{_LEGACY_CLI_QUOTED_DIR}{_LEGACY_CLI_BIN_NAME}'"
-    rf"|(?:{_LEGACY_CLI_UNQUOTED_DIR})?{_LEGACY_CLI_PY_NAME} -m freehand"
-    rf"|{_LEGACY_CLI_QUOTED_DIR}{_LEGACY_CLI_PY_NAME}' -m freehand)"
-)
-
-
-def _legacy_idle_explore_prompt_pattern(ideas_pat: str, notify_first_pat: str, notify_second_pat: str) -> str:
-    return (
-        r"Silently explore and advance the top open idea shown in `\[Pre-filter output\]`\.[ \t]*\n"
-        rf"- Update its status/notes via `{ideas_pat} update <id> --status exploring` or `done <id>`\.[ \t]*\n"
-        r"- Record genuinely durable insights in `MEMORY\.md` / `topics/` / `MAP\.md` \(`\[\[links\]\]`\)\.[ \t]*\n"
-        rf'- ONLY call `{notify_first_pat} "\.\.\."` if you produce a concrete, high-value result worth '
-        r"interrupting the owner; for low-urgency notes, queue a single-surface mention with "
-        rf'`{notify_second_pat} "\.\.\." --mention` instead\.'
-    )
-
-
-_LEGACY_IDLE_EXPLORE_PROMPT_RE = re.compile(
-    _legacy_idle_explore_prompt_pattern(
-        rf"(?P<cli>{_LEGACY_CLI_PREFIX_PAT}) ideas",
-        r"(?P=cli) notify",
-        r"(?P=cli) notify",
-    )
-)
 
 
 def _default_idle_explore_prompt(
@@ -736,18 +705,6 @@ def _default_idle_explore_prompt(
         "high-value result worth interrupting the owner; for low-urgency notes, queue a single-surface mention "
         f"with `{notify_cmd} \"...\" --mention` instead."
     )
-
-
-def _is_legacy_idle_explore_prompt(prompt: str) -> bool:
-    clean = str(prompt or "").replace("\r\n", "\n").strip()
-    if not clean:
-        return False
-    if _LEGACY_IDLE_EXPLORE_PROMPT_RE.fullmatch(clean) is not None:
-        return True
-    cur_ideas = re.escape(assistant_home.ideas_cli_command())
-    cur_notify = re.escape(assistant_home.notify_cli_command())
-    cur_pattern = _legacy_idle_explore_prompt_pattern(cur_ideas, cur_notify, cur_notify)
-    return re.fullmatch(cur_pattern, clean) is not None
 
 
 def _clean_focus_episode_text(text: str) -> str:
@@ -1006,36 +963,8 @@ class SchedulerManager:
             if "profile" not in cols:
                 with conn:
                     conn.execute("ALTER TABLE schedules ADD COLUMN profile TEXT")
-            self._migrate_legacy_living_presets(conn)
             self._initialized_path = path
         return conn
-
-    @staticmethod
-    def _migrate_legacy_living_presets(conn: sqlite3.Connection) -> None:
-        """Upgrade untouched pre-v0.2.13 living idle-explore prompts to handle both idea and focus_expand."""
-        rows = conn.execute(
-            "SELECT id, prompt, metadata_json FROM schedules WHERE name = 'idle-explore' AND target = 'worker'"
-        ).fetchall()
-        to_upgrade: list[str] = []
-        for row in rows:
-            try:
-                meta = json.loads(row["metadata_json"] or "{}")
-            except ValueError:
-                meta = {}
-            if not (isinstance(meta, dict) and meta.get("preset") == "living"):
-                continue
-            if _is_legacy_idle_explore_prompt(str(row["prompt"] or "")):
-                to_upgrade.append(str(row["id"]))
-        if not to_upgrade:
-            return
-        new_prompt = _default_idle_explore_prompt()
-        now = time.time()
-        with conn:
-            for sid in to_upgrade:
-                conn.execute(
-                    "UPDATE schedules SET prompt = ?, updated_at = ? WHERE id = ?",
-                    (new_prompt, now, sid),
-                )
 
     def _fetch_row_locked(self, conn: sqlite3.Connection, sched_id: str) -> sqlite3.Row:
         needle = str(sched_id or "").strip()
@@ -2362,60 +2291,29 @@ class SchedulerManager:
 
         def run_foreground() -> None:
             canonical = None
-            inbox: queue.Queue[dict[str, Any]] = queue.Queue()
-            attached = False
             source = f"schedule:{sid}:{run_id}"
             try:
                 canonical = self.hub.ensure_assistant_session()
                 pre_cost, _pre_known, pre_turns = budget_mod.session_usage(canonical.dir)
-                with canonical.lock:
-                    canonical.listeners.append(inbox.put)
-                    attached = True
-                canonical.send(
+                from freehand.control import await_turn_reply
+                result = await_turn_reply(
+                    canonical,
                     full_prompt or f"Execute scheduled task: {sched['name']}",
-                    mode="queue",
                     source=source,
+                    mode="queue",
                 )
-                active = False
-                step_text = ""
-                last_text = ""
-                turn_status = ""
-                turn_summary = ""
-                while True:
-                    try:
-                        ev = inbox.get(timeout=0.5)
-                    except queue.Empty:
-                        if not active and not canonical.busy and inbox.empty():
-                            break
-                        continue
-                    kind = ev.get("type")
-                    if kind == "user" and ev.get("source") == source:
-                        active = True
-                        step_text = ""
-                        last_text = ""
-                    elif active and kind == "model_call":
-                        if step_text.strip():
-                            last_text = step_text
-                        step_text = ""
-                    elif active and kind == "text":
-                        step_text += str(ev.get("delta") or "")
-                    elif kind == "turn_end" and (ev.get("source") == source or active):
-                        turn_status = str(ev.get("status") or "")
-                        turn_summary = str(ev.get("summary") or "")
-                        if step_text.strip():
-                            last_text = step_text
-                            step_text = ""
-                        break
-                    elif kind == "idle":
-                        break
 
                 post_cost, post_known, post_turns = budget_mod.session_usage(canonical.dir)
                 delta_cost = max(0.0, round(post_cost - pre_cost, 6))
                 delta_turns = max(0, post_turns - pre_turns)
-                reply_text = (step_text.strip() or last_text.strip() or turn_summary.strip()).strip()
-                ok = turn_status in ("replied", "done")
+                reply_text = result.reply
+                ok = result.status in ("replied", "done")
                 final_status = "completed" if ok else "failed"
-                err = "" if ok else (turn_summary or f"Foreground schedule stopped: {turn_status or 'interrupted'}")
+                err = (
+                    ""
+                    if ok
+                    else (result.summary or f"Foreground schedule stopped: {result.status or 'interrupted'}")
+                )
                 self.budget.record_outcome(
                     budget_run_id,
                     status=final_status,
@@ -2456,10 +2354,6 @@ class SchedulerManager:
                     increment_run=True,
                 )
             finally:
-                if attached and canonical is not None:
-                    with canonical.lock:
-                        if inbox.put in canonical.listeners:
-                            canonical.listeners.remove(inbox.put)
                 with self._lock:
                     self._in_flight.discard(sid)
                 fg_done.set()

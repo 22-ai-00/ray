@@ -14,6 +14,7 @@ import copy
 import json
 import math
 import os
+import queue
 import re
 import shutil
 import threading
@@ -250,6 +251,93 @@ class TurnStart(NamedTuple):
     images: int
     preview: str = ""
     at: float = 0
+
+
+class TurnReply(NamedTuple):
+    status: str
+    summary: str
+    reply: str
+    turn_end: dict[str, Any] | None
+
+
+def await_turn_reply(
+    controller: Any,
+    prompt: str,
+    *,
+    source: str,
+    mode: str = "queue",
+    origin: dict[str, Any] | None = None,
+    stop_check: Callable[[], bool] | None = None,
+    timeout_s: float | None = None,
+    poll_timeout_s: float = 0.5,
+) -> TurnReply:
+    """Attach listener, enqueue *prompt* on *controller*, pump until turn_end/idle, and detach."""
+    inbox: queue.Queue[dict[str, Any]] = queue.Queue()
+    attached = False
+    try:
+        with controller.lock:
+            controller.listeners.append(inbox.put)
+            attached = True
+        send_kwargs: dict[str, Any] = {"mode": mode, "source": source}
+        if origin is not None:
+            send_kwargs["origin"] = origin
+        controller.send(prompt, **send_kwargs)
+
+        active = False
+        step_text = ""
+        last_text = ""
+        turn_status = ""
+        turn_summary = ""
+        turn_end_ev: dict[str, Any] | None = None
+        deadline = (time.monotonic() + float(timeout_s)) if timeout_s is not None else None
+
+        while not (stop_check is not None and stop_check()):
+            wait_s = poll_timeout_s
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                wait_s = min(wait_s, remaining)
+            try:
+                ev = inbox.get(timeout=wait_s)
+            except queue.Empty:
+                if not active and not controller.busy and inbox.empty():
+                    break
+                continue
+            kind = ev.get("type")
+            if kind == "user" and ev.get("source") == source:
+                active = True
+                step_text = ""
+                last_text = ""
+            elif active and kind == "model_call":
+                if step_text.strip():
+                    last_text = step_text
+                step_text = ""
+            elif active and kind == "text":
+                step_text += str(ev.get("delta") or "")
+            elif kind == "turn_end" and (ev.get("source") == source or active):
+                turn_status = str(ev.get("status") or "")
+                turn_summary = str(ev.get("summary") or "")
+                turn_end_ev = ev
+                if step_text.strip():
+                    last_text = step_text
+                    step_text = ""
+                break
+            elif kind == "idle":
+                break
+
+        reply_text = step_text.strip() or last_text.strip() or turn_summary.strip()
+        return TurnReply(
+            status=turn_status,
+            summary=turn_summary,
+            reply=reply_text,
+            turn_end=turn_end_ev,
+        )
+    finally:
+        if attached:
+            with controller.lock:
+                if inbox.put in controller.listeners:
+                    controller.listeners.remove(inbox.put)
 
 
 class HistoryIndex:
