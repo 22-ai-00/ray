@@ -384,9 +384,7 @@ def default_steer_ack(
     incoming_text: str,
     *,
     previous_reply: str = "",
-    active_turn_text: str = "",
 ) -> str:
-    del active_turn_text
     snip = _clip_line(_strip_peer_prefix(incoming_text), 24)
     if _prefer_zh(incoming_text):
         if snip:
@@ -664,6 +662,8 @@ _CHECKIN_OUTER_QUOTES = (
     ("『", "』"),
     ("`", "`"),
 )
+
+
 def _resolve_checkin_zh(active_turn_text: str, lang: str = "") -> bool:
     norm_lang = i18n._normalize_override(lang) if lang else None
     if norm_lang in i18n.SUPPORTED_LANGUAGES:
@@ -1055,13 +1055,9 @@ def build_live_status_reply(
     retrying: bool = False,
     previous_reply: str = "",
     active_workers: list[dict[str, Any]] | None = None,
-    persona_cue: str = "",
     recent_conversation: list[dict[str, str]] | None = None,
-    triage_config: dict[str, Any] | None = None,
-    is_peer_bot: bool = False,
 ) -> str:
     """Synthesize a concise, natural real-time status answer covering foreground and active workers."""
-    del persona_cue, triage_config, is_peer_bot
     zh = _prefer_zh(incoming_text)
     eff_prev = previous_reply or _extract_last_assistant_reply(recent_conversation)
     workers = _normalize_active_workers(active_workers)
@@ -1143,32 +1139,6 @@ def build_live_status_reply(
             f"Still in progress ({dur_text}) — I'll ping you right away when it's done.",
         ]
     return _pick_non_repeating(candidates, eff_prev)
-
-
-def synthesize_status_reply(
-    incoming_text: str,
-    *,
-    active_turn_text: str = "",
-    active_doing: dict[str, Any] | None = None,
-    active_tool_count: int = 0,
-    active_recent_steps: list[str] | None = None,
-    active_reasoning: str = "",
-    elapsed_s: float = 0.0,
-    retrying: bool = False,
-    previous_reply: str = "",
-) -> str:
-    """Backwards-compatible wrapper delegating to `build_live_status_reply`."""
-    return build_live_status_reply(
-        incoming_text,
-        active_turn_text=active_turn_text,
-        active_doing=active_doing,
-        active_tool_count=active_tool_count,
-        active_recent_steps=active_recent_steps,
-        active_reasoning=active_reasoning,
-        elapsed_s=elapsed_s,
-        retrying=retrying,
-        previous_reply=previous_reply,
-    )
 
 
 def synthesize_meta_reply(
@@ -1319,7 +1289,6 @@ def fallback_busy_decision(
         "ack": default_steer_ack(
             incoming_text,
             previous_reply=previous_reply,
-            active_turn_text=active_turn_text,
         ),
         "reply": "",
     }
@@ -2017,10 +1986,7 @@ def classify_and_maybe_reply(
                     retrying=retrying,
                     previous_reply=prev_reply,
                     active_workers=active_workers,
-                    persona_cue=persona_cue,
                     recent_conversation=recent_conversation,
-                    triage_config=triage_config,
-                    is_peer_bot=False,
                 ),
             }
 

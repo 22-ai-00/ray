@@ -2499,10 +2499,7 @@ class GatewayManager:
                         retrying=eff_retrying,
                         previous_reply=last_reply,
                         active_workers=active_workers,
-                        persona_cue=persona_cue,
                         recent_conversation=recent_conversation,
-                        triage_config=triage_cfg,
-                        is_peer_bot=is_peer_bot,
                     )
                 self._send_reply(adapter, msg, reply_text)
                 if reacted_ok:
@@ -2736,7 +2733,6 @@ class GatewayManager:
                             final_ack = triage.default_steer_ack(
                                 raw_text,
                                 previous_reply=last_reply,
-                                active_turn_text=eff_turn_text,
                             )
                         else:
                             final_ack = ack_text
