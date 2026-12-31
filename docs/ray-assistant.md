@@ -139,6 +139,26 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Phase A Low-Risk Harness Slimming (`v0.2.39`)
+
+- **A1 — Proactive check-in dead code & regex censors (`src/freehand/gateway/triage.py`, `+7/-184`, net `-177`)**:
+  deleted zero-caller `build_proactive_checkin_message` and 9 output-censorship regexes plus `_echoes_active_turn`,
+  `_contains_raw_tool_paste`, and `_sanitize_proactive_checkin_output`; kept `SKIP` detection, wrapper stripping,
+  whitespace/length bounds `[4, 160]`, and credential redaction so natural 1-sentence progress syncs pass through.
+- **A2 — Legacy `idle-explore` prompt migration (`src/freehand/assistant/scheduler.py`, part of `+11/-117`)**:
+  deleted the pre-`v0.2.13` CLI/prompt migration regexes, `_is_legacy_idle_explore_prompt`, and
+  `_migrate_legacy_living_presets` while keeping non-legacy preset initialization and `handback`/`profile` schema
+  migrations intact.
+- **A3 — Busy secondary burst timers (`src/freehand/gateway/manager.py`, part of `+10/-211`)**:
+  deleted `_busy_bursts`, `_busy_burst_gen`, `_flush_busy_burst*`, `_cancel_busy_burst*`, `_has_busy_bursts_for_chat`,
+  and all busy-timer hooks while preserving idle burst coalescing (`_burst_pending`). Busy messages now go directly
+  to busy triage or queue without a second debounce timer.
+- **A4 — Shared `await_turn_reply` helper (`src/freehand/control.py`, `+88/-0`)**:
+  extracted `TurnReply` and `await_turn_reply()` to replace duplicated `inbox.get(timeout=0.5)` event pumps in
+  `GatewayManager._on_secret_card_saved` and `SchedulerManager.run_foreground` with identical timeout, cancellation,
+  `turn_end`, `reply`/`summary` fallback, and unsubscribe cleanup semantics.
+- **Measured net reduction**: `src/` `+116/-512` (net **`-396` LOC**); including tests `+208/-832` (net **`-624` LOC**).
+
 ### Minimalist Soul Compass & Subtraction-First PR Bar (`v0.2.38`)
 
 - **Minimalist core compass in `DEFAULT_SELF_MD` / `DEFAULT_SELF_MD_EN` (`src/freehand/assistant/home.py`)**:
