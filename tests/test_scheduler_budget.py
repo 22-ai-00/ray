@@ -1512,6 +1512,10 @@ def test_format_ts_accepts_iso_strings_and_warns_without_crashing(caplog):
         assert sched_mod._format_ts(True) == ""
         assert sched_mod._format_ts(float("nan")) == ""
         assert sched_mod._format_ts(1e30) == ""
+        assert sched_mod._format_ts("0001-01-01T00:00:00+08:00") == ""
+        assert sched_mod._format_ts("9999-12-31T23:59:59-08:00") == ""
+        assert assistant_home.coerce_timestamp("0001-01-01T00:00:00+08:00") is None
+        assert assistant_home.coerce_timestamp("9999-12-31T23:59:59-08:00") is None
 
     messages = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING]
     assert any("ISO timestamp" in m for m in messages)
@@ -1578,3 +1582,67 @@ def test_schedules_sqlite_iso_string_timestamps_do_not_break_status_or_prefilter
         now_ts=assistant_home.coerce_timestamp("2026-12-30T17:55:00+00:00"),
     )
     assert rc == 1
+
+
+def test_scheduler_tick_and_set_enabled_tolerate_iso_timestamp_columns(tmp_path):
+    db_path = tmp_path / "schedules.sqlite"
+    sm = sched_mod.SchedulerManager(hub=None, db_path=db_path)
+    now = assistant_home.coerce_timestamp("2026-12-30T18:00:00Z")
+    assert now is not None
+
+    once = sm.add_schedule(
+        name="once-iso",
+        kind="once",
+        run_at=now + 3600.0,
+        prompt="ping once",
+        target="notify",
+        enabled=False,
+        now_ts=now,
+    )
+    expected_run_at = assistant_home.coerce_timestamp("2026-12-30T19:30:00Z")
+    assert expected_run_at is not None
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("UPDATE schedules SET run_at = ? WHERE id = ?", ("2026-12-30T19:30:00Z", once["id"]))
+    conn.commit()
+    conn.close()
+
+    enabled_once = sm.set_enabled(once["id"], True, now_ts=now)
+    assert enabled_once["enabled"] is True
+    assert enabled_once["next_run_at"] == pytest.approx(expected_run_at)
+
+    hb = sm.add_schedule(
+        name="hb-iso",
+        kind="heartbeat",
+        interval_s=1800.0,
+        prompt="beat",
+        target="notify",
+        now_ts=now,
+    )
+    future_next = assistant_home.coerce_timestamp("2026-12-30T19:00:00Z")
+    assert future_next is not None
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("UPDATE schedules SET next_run_at = ? WHERE id = ?", ("2026-12-30T19:00:00Z", hb["id"]))
+    conn.commit()
+    conn.close()
+
+    assert sm.tick(now_ts=now) == []
+    assert sm.get_schedule(hb["id"])["next_run_at"] == pytest.approx(future_next)
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("UPDATE schedules SET next_run_at = ? WHERE id = ?", ("2026-12-30T17:00:00Z", hb["id"]))
+    conn.commit()
+    conn.close()
+
+    fired = sm.tick(now_ts=now)
+    assert len(fired) == 1
+    after_hb = sm.get_schedule(hb["id"])
+    assert after_hb["run_count"] == 1
+    assert after_hb["next_run_at"] == pytest.approx(now + 1800.0)
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("UPDATE schedules SET next_run_at = ? WHERE id = ?", ("not-a-timestamp", hb["id"]))
+    conn.commit()
+    conn.close()
+
+    assert sm.tick(now_ts=now) == []
+    assert sm.get_schedule(hb["id"])["run_count"] == 1

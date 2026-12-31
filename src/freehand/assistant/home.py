@@ -656,12 +656,20 @@ def coerce_timestamp(ts: Any) -> float | None:
         except ValueError:
             logger.warning("Ignoring unparseable timestamp string %r", ts)
             return None
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=_dt.timezone.utc)
-        else:
-            dt = dt.astimezone(_dt.timezone.utc)
+        try:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_dt.timezone.utc)
+            else:
+                dt = dt.astimezone(_dt.timezone.utc)
+            val = dt.timestamp()
+        except (OverflowError, OSError, ValueError):
+            logger.warning("Ignoring out-of-range timestamp string %r", ts)
+            return None
+        if not math.isfinite(val):
+            logger.warning("Ignoring non-finite timestamp string %r", ts)
+            return None
         logger.warning("Coerced ISO-8601 timestamp string %r to Unix epoch float", ts)
-        return dt.timestamp()
+        return val
     logger.warning("Ignoring unsupported timestamp value %r (%s)", ts, type(ts).__name__)
     return None
 
@@ -706,10 +714,14 @@ def format_timestamp_iso(ts: Any) -> str:
         except ValueError:
             logger.warning("Ignoring unparseable timestamp string %r", ts)
             return ""
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=_dt.timezone.utc)
-        else:
-            dt = dt.astimezone(_dt.timezone.utc)
+        try:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_dt.timezone.utc)
+            else:
+                dt = dt.astimezone(_dt.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            logger.warning("Ignoring out-of-range timestamp string %r", ts)
+            return ""
         logger.warning("Coerced non-numeric ISO timestamp string %r in format_timestamp_iso()", ts)
         return dt.replace(microsecond=0).isoformat()
     logger.warning("Ignoring unsupported timestamp value %r (%s)", ts, type(ts).__name__)

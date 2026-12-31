@@ -7,7 +7,6 @@ foreground chat, steering, and `/stop` never block or cancel background work.
 from __future__ import annotations
 
 import contextlib
-import datetime as _dt
 import json
 import math
 import os

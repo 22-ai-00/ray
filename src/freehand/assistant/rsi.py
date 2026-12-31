@@ -10,7 +10,6 @@ Default mode is `auto` (maximum autonomy with zero approval popups), guarded by:
 from __future__ import annotations
 
 import contextlib
-import datetime as _dt
 import json
 import os
 import re
