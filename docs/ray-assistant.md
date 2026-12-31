@@ -140,6 +140,23 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### KOOK Messaging Channel (`v0.2.41`)
+
+- **Non-streaming KOOK channel (PR #33)**: added a first-class KOOK messaging adapter with rich CardMessage
+  rendering, Gateway WebSocket v3 long-connection support (zero public IP required), and guided setup,
+  intentionally skipping Feishu-style live CoT streaming cards/Stop buttons (`supports_live_turn_card = False`):
+  - `src/freehand/gateway/kook_card.py`: GFM-to-KMarkdown conversion, native `paragraph` tables (2–3 columns)
+    with CJK-aligned monospace fallback for wider/oversized tables, `image-group` and `file`/`audio`/`video`
+    modules, strict KOOK limits (`<=48` modules, `<=4,800` chars/section, `<=7,500` chars/card JSON), and safe
+    inbound `type=10` text extraction.
+  - `src/freehand/gateway/adapters/kook.py`: zero-new-dependency WS v3 (`compress=1` zlib/JSON, `sn` dedup,
+    heartbeat, `RESUME`, `ReconnectLoop`), DM and guild channel routing, mention/self/peer-bot filtering,
+    bounded CDN media downloads, multipart `asset/create`, CardMessage-to-KMarkdown fallback, HTTP 429 retry,
+    lightweight `edit`/`delete` KMarkdown progress stubs (`supports_edit = True`), and emoji reactions.
+  - `src/freehand/gateway/kook_setup.py` and CLI/wizard wiring: `ray gateway kook-init` (live `user/me`
+    check, OAuth2 invite URL, `0600` persistence, token redaction), `ray setup channels` entry,
+    `/secret channel kook`, `ray gateway add-channel kook`, `ray notify --channel kook`, and health checks.
+
 ### FreeHand Minimalism Audit of v0.2.31–v0.2.39 (`v0.2.40`)
 
 - **Net `-1,174` LOC minimalism audit (PR #32; `src/` `-590` LOC)**: audited `v0.2.31`–`v0.2.39` against
