@@ -139,6 +139,19 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Resilient ISO-8601 & Invalid Timestamp Handling (`v0.2.37`)
+
+- **Shared ISO-8601 / invalid timestamp coercion across assistant SQLite stores (PR #31)**: added
+  `format_timestamp_iso()` and `coerce_timestamp()` in `src/freehand/assistant/home.py` and routed `_format_ts()`
+  across all five assistant SQLite stores (`scheduler`, `budget`, `workers`, `ideas`, `rsi`) through them so
+  dirty ISO-8601 strings or invalid/out-of-range timestamps warn and degrade cleanly instead of crashing
+  `/api/gateway/status` or `ray update` health checks.
+- **Scheduler timestamp & extreme-offset hardening (PR #31)**: guarded `astimezone()` / `timestamp()` against
+  `OverflowError`/`OSError`/`ValueError` on extreme ISO offsets (e.g., `0001-01-01T00:00:00+08:00`,
+  `9999-12-31T23:59:59-08:00`), coerced `run_at` in `SchedulerManager.set_enabled()` for `once` schedules, and
+  handled SQLite `TEXT` `next_run_at` values in `SchedulerManager.tick()` so ISO due timestamps fire and heal
+  instead of staying wedged behind SQLite `TEXT > REAL` ordering.
+
 ### Feishu Notification Cards, Linux Linger Fixes & Group Mention Allowlist (`v0.2.36`)
 
 - **Feishu proactive notifications default to interactive cards (PR #28)**: `notify_owner` / `deliver_proactive`
