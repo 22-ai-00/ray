@@ -636,104 +636,45 @@ def coerce_timestamp(ts: Any) -> float | None:
     """Coerce a Unix epoch number or ISO-8601 string into UTC epoch seconds, or None."""
     if ts is None:
         return None
-    if isinstance(ts, bool):
-        logger.warning("Ignoring boolean timestamp value %r", ts)
-        return None
-    if isinstance(ts, (int, float)):
-        val = float(ts)
-        if math.isfinite(val):
-            return val
-        logger.warning("Ignoring non-finite timestamp value %r", ts)
-        return None
-    if isinstance(ts, str):
-        text = ts.strip()
-        if not text:
-            return None
-        try:
-            val = float(text)
-        except ValueError:
-            val = None
-        if val is not None:
+    if not isinstance(ts, bool):
+        if isinstance(ts, (int, float)):
+            val = float(ts)
             if math.isfinite(val):
                 return val
-            logger.warning("Ignoring non-finite timestamp string %r", ts)
-            return None
-        iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
-        try:
-            dt = _dt.datetime.fromisoformat(iso)
-        except ValueError:
-            logger.warning("Ignoring unparseable timestamp string %r", ts)
-            return None
-        try:
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=_dt.timezone.utc)
+        elif isinstance(ts, str):
+            text = ts.strip()
+            if not text:
+                return None
+            try:
+                val = float(text)
+            except ValueError:
+                iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+                try:
+                    dt = _dt.datetime.fromisoformat(iso)
+                    dt = dt.replace(tzinfo=_dt.timezone.utc) if dt.tzinfo is None else dt.astimezone(_dt.timezone.utc)
+                    val = dt.timestamp()
+                except (OverflowError, OSError, ValueError):
+                    val = math.nan
+                if math.isfinite(val):
+                    logger.warning("Coerced ISO timestamp string %r to Unix epoch float", ts)
+                    return val
             else:
-                dt = dt.astimezone(_dt.timezone.utc)
-            val = dt.timestamp()
-        except (OverflowError, OSError, ValueError):
-            logger.warning("Ignoring out-of-range timestamp string %r", ts)
-            return None
-        if not math.isfinite(val):
-            logger.warning("Ignoring non-finite timestamp string %r", ts)
-            return None
-        logger.warning("Coerced ISO-8601 timestamp string %r to Unix epoch float", ts)
-        return val
-    logger.warning("Ignoring unsupported timestamp value %r (%s)", ts, type(ts).__name__)
+                if math.isfinite(val):
+                    return val
+    logger.warning("Ignoring unparseable timestamp %r", ts)
     return None
 
 
 def format_timestamp_iso(ts: Any) -> str:
     """Format a Unix epoch number or ISO-8601 string as UTC ISO-8601 without raising."""
-    if ts is None:
+    val = coerce_timestamp(ts)
+    if val is None:
         return ""
-    if isinstance(ts, bool):
-        logger.warning("Ignoring boolean timestamp value %r", ts)
+    try:
+        return _dt.datetime.fromtimestamp(val, tz=_dt.timezone.utc).replace(microsecond=0).isoformat()
+    except (OverflowError, OSError, ValueError):
+        logger.warning("Ignoring out-of-range timestamp %r", ts)
         return ""
-    if isinstance(ts, (int, float)):
-        val = float(ts)
-        if not math.isfinite(val):
-            logger.warning("Ignoring non-finite timestamp value %r", ts)
-            return ""
-        try:
-            return _dt.datetime.fromtimestamp(val, tz=_dt.timezone.utc).replace(microsecond=0).isoformat()
-        except (OverflowError, OSError, ValueError):
-            logger.warning("Ignoring out-of-range timestamp value %r", ts)
-            return ""
-    if isinstance(ts, str):
-        text = ts.strip()
-        if not text:
-            return ""
-        try:
-            val = float(text)
-        except ValueError:
-            val = None
-        if val is not None:
-            if not math.isfinite(val):
-                logger.warning("Ignoring non-finite timestamp string %r", ts)
-                return ""
-            try:
-                return _dt.datetime.fromtimestamp(val, tz=_dt.timezone.utc).replace(microsecond=0).isoformat()
-            except (OverflowError, OSError, ValueError):
-                logger.warning("Ignoring out-of-range timestamp string %r", ts)
-                return ""
-        iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
-        try:
-            dt = _dt.datetime.fromisoformat(iso)
-        except ValueError:
-            logger.warning("Ignoring unparseable timestamp string %r", ts)
-            return ""
-        try:
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=_dt.timezone.utc)
-            else:
-                dt = dt.astimezone(_dt.timezone.utc)
-        except (OverflowError, OSError, ValueError):
-            logger.warning("Ignoring out-of-range timestamp string %r", ts)
-            return ""
-        logger.warning("Coerced non-numeric ISO timestamp string %r in format_timestamp_iso()", ts)
-        return dt.replace(microsecond=0).isoformat()
-    logger.warning("Ignoring unsupported timestamp value %r (%s)", ts, type(ts).__name__)
-    return ""
 
 
 def _resolve_home_path() -> Path:
