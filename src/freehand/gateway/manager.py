@@ -90,8 +90,6 @@ def _resolve_failover_notice(ev: dict[str, Any]) -> str:
             return i18n.format_recovery_notice(primary)
         if kind == "failover" and primary and fallback:
             return i18n.format_failover_notice(primary, fallback)
-        if kind == "refusal_fallback" and primary and fallback:
-            return i18n.format_refusal_fallback_notice(primary, fallback)
     return str(ev.get("failover_notice") or "").strip()
 
 
