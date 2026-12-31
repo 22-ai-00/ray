@@ -338,6 +338,9 @@ def build_reflection_prompt(
             "长细节下沉到 `topics/<slug>.md`。\n"
             "- 合并读写命令并控制单次输出精简（避免整库/大文件全量回显），"
             "确保在轮次预算内完成更新并给出简短收尾回复。\n"
+            "- **优先做减法、沉淀在家目录**：把复盘收获留在 `~/.ray-fh/` 的笔记、`skills/` 或 `bin/` 脚本中；"
+            "不要随意给 Ray 源码提 PR 往外壳里堆状态机、配置开关或防御限制，除非修复真实报错/崩溃/安全/协议硬 bug "
+            "或执行净减法。\n"
             "- 不要修改助手家目录之外的无关文件。"
             f"{overflow_alert}"
         )
@@ -422,6 +425,9 @@ def build_reflection_prompt(
         "offload deep details to `topics/<slug>.md`.\n"
         "- Batch reads and edits into concise, bounded-output commands "
         "(avoid dumping large files or full logs) so you finish and reply cleanly within the turn budget.\n"
+        "- **Subtract first & keep wins in `~/.ray-fh/`**: distill improvements into notes, `skills/`, or `bin/` "
+        "scripts; do NOT open Ray source PRs adding state machines, config toggles, or defensive restrictions "
+        "unless fixing a real error/crash/security/protocol bug or performing net subtraction.\n"
         "- Do not modify unrelated files outside your assistant home."
         f"{overflow_alert_en}"
     )
