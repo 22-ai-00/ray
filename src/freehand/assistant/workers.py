@@ -1516,73 +1516,31 @@ class WorkerManager:
         return retry_needed
 
     def _deliver_handback_batch(self, origin_key: tuple[str, str], rows: list[dict[str, Any]]) -> None:
-        from freehand.control import ControlError
+        from freehand.control import ControlError, await_turn_reply
 
         batch_ids = [r["id"] for r in rows]
         platform, chat_id = origin_key
         reply_to = next((r["origin_reply_to"] for r in reversed(rows) if r.get("origin_reply_to")), None)
         retry_needed = False
-        canonical: Controller | None = None
-        inbox: queue.Queue[dict[str, Any]] = queue.Queue()
         source = f"worker-handback:{uuid.uuid4().hex[:10]}"
         prompt = self._format_handback_prompt(origin_key, rows)
-        listener_attached = False
         try:
             canonical = self.hub.ensure_assistant_session()
-            with canonical.lock:
-                canonical.listeners.append(inbox.put)
-                listener_attached = True
-            canonical.send(prompt, mode="queue", source=source)
-
-            active = False
-            step_text = ""
-            last_text = ""
-            turn_status = ""
-            turn_summary = ""
-            evicted = False
-
-            while not self._shutting_down:
-                try:
-                    ev = inbox.get(timeout=0.5)
-                except queue.Empty:
-                    if not active and not canonical.busy and inbox.empty():
-                        evicted = True
-                        break
-                    continue
-                kind = ev.get("type")
-                if kind == "user" and ev.get("source") == source:
-                    active = True
-                    step_text = ""
-                    last_text = ""
-                elif active and kind == "model_call":
-                    if step_text.strip():
-                        last_text = step_text
-                    step_text = ""
-                elif active and kind == "text":
-                    step_text += str(ev.get("delta") or "")
-                elif kind == "turn_end" and (ev.get("source") == source or active):
-                    turn_status = str(ev.get("status") or "")
-                    turn_summary = str(ev.get("summary") or "")
-                    if step_text.strip():
-                        last_text = step_text
-                        step_text = ""
-                    break
-                elif kind == "idle" and not active:
-                    # A foreground /stop cleared deferred queue before this handback turn ran.
-                    evicted = True
-                    break
-                elif kind == "idle" and active:
-                    break
-
+            result = await_turn_reply(
+                canonical,
+                prompt,
+                source=source,
+                mode="queue",
+                stop_check=lambda: self._shutting_down,
+            )
             if self._shutting_down:
                 return
-            if evicted or turn_status not in ("replied", "done"):
+            if result.status not in ("replied", "done"):
                 retry_needed = self._bump_report_attempts(rows)
                 return
 
             self._mark_handback_reported(rows)
-            reply_text = (step_text.strip() or last_text.strip() or turn_summary.strip()
-                          or self._fallback_handback_text(rows))
+            reply_text = result.reply or self._fallback_handback_text(rows)
             gateway = getattr(self.hub, "gateway", None)
             if platform and chat_id and gateway is not None:
                 gateway.deliver_proactive(
@@ -1596,10 +1554,6 @@ class WorkerManager:
             if not self._shutting_down:
                 retry_needed = self._bump_report_attempts(rows)
         finally:
-            if listener_attached and canonical is not None:
-                with canonical.lock:
-                    if inbox.put in canonical.listeners:
-                        canonical.listeners.remove(inbox.put)
             with self._lock:
                 for wid in batch_ids:
                     self._in_flight_handback_ids.discard(wid)
