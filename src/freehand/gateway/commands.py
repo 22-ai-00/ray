@@ -1411,8 +1411,8 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
         elif tokens[0].lower() == "channel":
             if len(tokens) < 2:
                 return t(
-                    "用法：`/secret channel <feishu|telegram|discord|slack|dingtalk|email>`",
-                    "Usage: `/secret channel <feishu|telegram|discord|slack|dingtalk|email>`",
+                    "用法：`/secret channel <feishu|kook|telegram|discord|slack|dingtalk|email>`",
+                    "Usage: `/secret channel <feishu|kook|telegram|discord|slack|dingtalk|email>`",
                 )
             kind, target = "channel", tokens[1].lower()
         elif tokens[0].lower() in ("env", "secret"):

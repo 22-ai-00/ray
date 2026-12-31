@@ -64,7 +64,8 @@ proxy settings (including SOCKS proxies via `socksio`).
 
 ### Human-Like Continuous Listening, Busy 3-Way Triage & Concentric Idle Learning (`v0.2.13`)
 
-- **Idle short-burst coalescing**: on remote IM platforms (`feishu`, `telegram`, `slack`, `discord`, `dingtalk`),
+- **Idle short-burst coalescing**: on remote IM platforms (`feishu`, `kook`, `telegram`, `slack`, `discord`,
+  `dingtalk`),
   rapid consecutive short text bubbles from the same sender are merged with `\n` (keeping the latest `message_id`)
   into one turn. Attachments, messages `>= 200` chars, slash commands, busy turns, and `local`/`email` bypass
   debounce immediately. Configure via `assistant.json["gateway"]["debounce_s"]` or `FREEHAND_GATEWAY_DEBOUNCE_S`
@@ -733,6 +734,9 @@ export FEISHU_APP_ID=...
 export FEISHU_APP_SECRET=...
 export FEISHU_DOMAIN=feishu   # or lark
 
+# KOOK (Kaiheila WS v3 + CardMessage — requires `[channels]` / `[all]`, or `websockets`)
+export KOOK_BOT_TOKEN=...
+
 # Telegram (pure-stdlib long polling)
 export TELEGRAM_BOT_TOKEN=...
 
@@ -784,6 +788,26 @@ picking `feishu` in `ray setup`):
   returned in `--json`. Manual App ID / App Secret entry remains available in `ray setup channels` and as a
   prompted fallback if QR registration fails or is cancelled.
 
+### KOOK Guided Bot Setup
+
+KOOK (formerly Kaiheila) delivers outbound replies as API v3 CardMessages with table rendering, multipart
+image/file/audio/video attachment uploads (`asset/create`), automatic KMarkdown fallback, lightweight
+progress stubs (`edit`/`delete`), emoji reactions, guild `@mention` routing, peer-bot `@mention` framing,
+and DM pairing.
+
+```sh
+# Guided setup: validates the bot token via /api/v3/user/me, optionally prints an invite URL,
+# saves 0600 ~/.ray-fh/channels.json, optionally pairs owner ID, and hot-reloads the gateway
+ray gateway kook-init
+printf '%s' "$KOOK_BOT_TOKEN" | ray gateway kook-init --token-stdin --owner <user_id> --json
+
+# Or configure non-interactively via env-var reference
+ray gateway add-channel kook --env-ref bot_token=KOOK_BOT_TOKEN --reload
+```
+
+You can also pick `kook` in `ray setup channels` and choose guided setup or manual env-var entry. Raw
+`bot_token` values are never printed or returned in `--json`.
+
 Configure channels non-interactively and hot-reload without restarting the daemon:
 
 ```sh
@@ -802,6 +826,10 @@ ray notify "Detailed report" --channel email --subject "Daily Digest"
 # Feishu bot-to-bot @mention: forces standard text delivery (reliable peer webhook trigger)
 # with a fail-closed self-mention loop guard and optional topic-thread reply
 ray notify "Please verify this checkpoint." --platform feishu --reply-to om_xxx --in-thread --at ou_peer:PeerBot
+# KOOK @mention: forces KMarkdown text delivery with (met)<uid>(met) syntax
+ray notify "Please verify this checkpoint." --platform kook --at <user_id> --chat <channel_id>
+ray notify "Build finished" --channel kook --chat dm:<user_id>
+ray notify "Plain markdown" --channel kook --as-text
 ```
 
 ---

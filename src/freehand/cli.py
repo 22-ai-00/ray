@@ -1318,6 +1318,39 @@ def cmd_gateway(args: argparse.Namespace) -> int:
         if as_json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
+    if action == "kook-init":
+        from freehand.gateway import kook_setup
+
+        as_json = bool(getattr(args, "json", False))
+        token_env = str(getattr(args, "token_env", "") or "").strip()
+        use_stdin = bool(getattr(args, "token_stdin", False))
+        if use_stdin and token_env:
+            msg = "Specify either --token-stdin or --token-env, not both."
+            print(json.dumps({"ok": False, "error": msg}) if as_json else msg, file=sys.stderr)
+            return 2
+        raw_token = ""
+        if use_stdin:
+            raw_token = sys.stdin.read().strip()
+            if not raw_token:
+                msg = "No KOOK bot token received on stdin."
+                print(json.dumps({"ok": False, "error": msg}) if as_json else msg, file=sys.stderr)
+                return 2
+        out_fn = (
+            (lambda line: print(line, file=sys.stderr, flush=True))
+            if as_json
+            else (lambda line: print(line, flush=True))
+        )
+        res = kook_setup.run_kook_guided_setup(
+            token=raw_token,
+            token_env=token_env,
+            client_id=str(getattr(args, "client_id", "") or ""),
+            owner_id=str(getattr(args, "owner", "") or ""),
+            reload_gateway=not bool(getattr(args, "no_reload", False)),
+            output_fn=out_fn,
+        )
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     if action == "send":
         state = daemon.read_state()
         if state is None or daemon.ping(state) is None:
@@ -5338,6 +5371,46 @@ def main(argv: list[str] | None = None) -> int:
             "emit redacted JSON to stdout (QR & progress go to stderr)",
         ),
     )
+    gp = g.add_parser(
+        "kook-init",
+        help=t(
+            "引导配置并验证 KOOK 机器人（保存 0600 配置，可选邀请链接与主人配对）",
+            "guided KOOK bot setup with live token verification (0600 config, optional invite URL & owner pairing)",
+        ),
+    )
+    gp.add_argument(
+        "--token-stdin",
+        action="store_true",
+        help=t("从标准输入读取 KOOK Bot Token", "read KOOK Bot Token from stdin"),
+    )
+    gp.add_argument(
+        "--token-env",
+        default="",
+        help=t("引用保存 KOOK Bot Token 的环境变量名", "env var name holding the KOOK Bot Token"),
+    )
+    gp.add_argument(
+        "--client-id",
+        default="",
+        help=t("可选：KOOK Client ID（用于生成邀请链接）", "optional: KOOK Client ID (for bot invite URL)"),
+    )
+    gp.add_argument(
+        "--owner",
+        default="",
+        help=t("可选：直接将指定 KOOK user_id 加入主人白名单", "optional: add KOOK user_id directly to owners"),
+    )
+    gp.add_argument(
+        "--no-reload",
+        action="store_true",
+        help=t("保存后不尝试热重载运行中的网关", "skip hot-reloading the running gateway after save"),
+    )
+    gp.add_argument(
+        "--json",
+        action="store_true",
+        help=t(
+            "以脱敏 JSON 输出结果（提示写入 stderr）",
+            "emit redacted JSON to stdout (progress goes to stderr)",
+        ),
+    )
     gp = g.add_parser("send", help=t("通过本地回环适配器发送测试消息",
                                      "send a message through the local loopback adapter"))
     gp.add_argument("text")
@@ -5484,11 +5557,11 @@ def main(argv: list[str] | None = None) -> int:
                    help=t("配合 --reply-to 在飞书话题内回复",
                           "reply inside the Feishu topic thread when used with --reply-to"))
     p.add_argument("--as-text", action="store_true",
-                   help=t("强制按标准纯文本消息发送（跳过飞书富文本卡片自动升级，便于机器人互 @）",
-                          "send as a standard plain text message (bypasses Feishu Card upgrade for bot @mentions)"))
+                   help=t("强制按标准纯文本消息发送（跳过飞书/KOOK 卡片升级，便于机器人互 @）",
+                          "send as plain text (bypasses Feishu/KOOK Card upgrade for bot @mentions)"))
     p.add_argument("--at", action="append", default=[],
-                   help=t("飞书 @提及 目标（open_id 或 open_id:显示名，可重复或逗号分隔；自动走纯文本并启用防自 @ 护栏）",
-                          "Feishu @mention target (open_id or open_id:Name; repeatable/comma-separated; implies text & self-mention guard)"))
+                   help=t("飞书/KOOK @提及 目标（user_id 或 id:显示名，可重复或逗号分隔；自动走纯文本）",
+                          "Feishu/KOOK @mention target (id or id:Name; repeatable/comma-separated; implies text)"))
     p.add_argument("--allow-self-at", action="store_true",
                    help=t("显式允许 @机器人自身 open_id（默认阻止以防死循环）",
                           "explicitly allow mentioning the bot's own open_id (blocked by default to prevent loops)"))

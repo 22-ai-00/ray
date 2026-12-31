@@ -27,6 +27,7 @@ from freehand.gateway.adapters.dingtalk import DingTalkAdapter
 from freehand.gateway.adapters.discord import DiscordAdapter
 from freehand.gateway.adapters.email import EmailAdapter
 from freehand.gateway.adapters.feishu import FeishuAdapter, has_inline_feishu_mentions
+from freehand.gateway.adapters.kook import KookAdapter
 from freehand.gateway.adapters.local import LocalAdapter
 from freehand.gateway.adapters.slack import SlackAdapter
 from freehand.gateway.adapters.telegram import TelegramAdapter
@@ -47,7 +48,7 @@ from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, 
 
 logger = logging.getLogger(__name__)
 
-_EXTERNAL_PLATFORMS = ("feishu", "telegram", "discord", "slack", "dingtalk", "email")
+_EXTERNAL_PLATFORMS = ("feishu", "kook", "telegram", "discord", "slack", "dingtalk", "email")
 KNOWN_PLATFORMS = ("local", *_EXTERNAL_PLATFORMS)
 
 _IMAGE_REF_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
@@ -62,7 +63,7 @@ LIVE_INITIAL_DELAY_S = 1.5
 _RETRY_NOTICE_MIN_INTERVAL_S = 15.0
 _QUEUED_NOTICE_BUSY_S = 20.0
 _QUEUED_NOTICE_INTERVAL_S = 15.0
-_DEBOUNCE_PLATFORMS = frozenset({"feishu", "telegram", "slack", "discord", "dingtalk"})
+_DEBOUNCE_PLATFORMS = frozenset({"feishu", "kook", "telegram", "slack", "discord", "dingtalk"})
 _DEFAULT_DEBOUNCE_S = 1.2
 _DEBOUNCE_MAX_TEXT_LEN = 200
 _TRIAGE_MIN_BUSY_S = 4.0
@@ -1392,6 +1393,13 @@ class GatewayManager:
         if feishu_cfg.get("enabled") is True or (feishu_cfg.get("enabled") is not False and fs_id and fs_sec):
             _register("feishu", feishu_cfg, (fs_id, fs_sec))
 
+        kook_cfg = self.store.adapter_config("kook")
+        if not kook_cfg and os.environ.get("KOOK_BOT_TOKEN"):
+            kook_cfg = {"enabled": True, "bot_token_env": "KOOK_BOT_TOKEN"}
+        kook_tok = resolve_secret(kook_cfg, "bot_token", "bot_token_env")
+        if kook_cfg.get("enabled") is True or (kook_cfg.get("enabled") is not False and kook_tok):
+            _register("kook", kook_cfg, (kook_tok,))
+
         tg_cfg = self.store.adapter_config("telegram")
         if not tg_cfg and os.environ.get("TELEGRAM_BOT_TOKEN"):
             tg_cfg = {"enabled": True, "bot_token_env": "TELEGRAM_BOT_TOKEN"}
@@ -1460,6 +1468,8 @@ class GatewayManager:
             return LocalAdapter()
         if platform == "feishu":
             return FeishuAdapter(cfg)
+        if platform == "kook":
+            return KookAdapter(cfg)
         if platform == "telegram":
             return TelegramAdapter(cfg)
         if platform == "discord":
@@ -2923,7 +2933,8 @@ class GatewayManager:
         for ext_plat in _EXTERNAL_PLATFORMS:
             ids = owners.get(ext_plat)
             if isinstance(ids, list) and ids:
-                _push(ext_plat, str(ids[0]))
+                raw_id = str(ids[0])
+                _push(ext_plat, raw_id if ext_plat != "kook" or raw_id.startswith("dm:") else f"dm:{raw_id}")
         for other_plat, ids in owners.items():
             if other_plat != "local" and isinstance(ids, list) and ids:
                 _push(str(other_plat), str(ids[0]))
@@ -2958,7 +2969,14 @@ class GatewayManager:
                 return (plat, str(rec["chat_id"]))
             ids = owners.get(plat)
             if isinstance(ids, list) and ids:
-                return (plat, "local-dm" if plat == "local" else str(ids[0]))
+                raw_id = str(ids[0])
+                if plat == "local":
+                    cid = "local-dm"
+                elif plat == "kook" and not raw_id.startswith("dm:"):
+                    cid = f"dm:{raw_id}"
+                else:
+                    cid = raw_id
+                return (plat, cid)
             return None
         candidates = self._owner_dm_candidates()
         if not candidates:
@@ -3027,7 +3045,7 @@ class GatewayManager:
                 "channel": "auto",
                 "platform": "",
                 "chat_id": explicit_chat,
-                "error": "mentions require an explicit platform (e.g. --platform feishu) when chat_id is set.",
+                "error": "mentions require an explicit platform (e.g. --platform feishu/kook) when chat_id is set.",
                 "error_code": "invalid_request",
             }
 
@@ -3079,7 +3097,7 @@ class GatewayManager:
         if mode == "auto" and not explicit_chat:
             candidates = self._owner_dm_candidates()
             if has_mentions:
-                candidates = [c for c in candidates if c[0] == "feishu"]
+                candidates = [c for c in candidates if c[0] in ("feishu", "kook")]
                 if not candidates:
                     return {
                         "delivered": False,
@@ -3087,7 +3105,9 @@ class GatewayManager:
                         "platform": "",
                         "chat_id": "",
                         "attempts": [],
-                        "error": "mentions require a paired Feishu owner DM or explicit --platform feishu.",
+                        "error": (
+                            "mentions require a paired Feishu/KOOK owner DM or explicit --platform feishu/kook."
+                        ),
                         "error_code": "invalid_request",
                     }
             if not candidates:
@@ -3196,6 +3216,8 @@ class GatewayManager:
             base_meta["msg_type"] = "text"
         elif isinstance(adapter, FeishuAdapter):
             base_meta["msg_type"] = "interactive"
+        elif isinstance(adapter, KookAdapter):
+            base_meta["msg_type"] = "card"
         if reply_in_thread is not None:
             base_meta["reply_in_thread"] = bool(reply_in_thread)
         if allow_self_mention:

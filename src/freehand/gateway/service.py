@@ -32,6 +32,7 @@ _DEFAULT_UPDATE_SYSTEMD_UNITS: tuple[str, ...] = (
 )
 _KNOWN_GATEWAY_EXTERNAL_PLATFORMS: frozenset[str] = frozenset({
     "feishu",
+    "kook",
     "telegram",
     "discord",
     "slack",
@@ -40,6 +41,7 @@ _KNOWN_GATEWAY_EXTERNAL_PLATFORMS: frozenset[str] = frozenset({
 })
 _EXTERNAL_REQUIRED_SECRET_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
     "feishu": (("app_id", "app_id_env"), ("app_secret", "app_secret_env")),
+    "kook": (("bot_token", "bot_token_env"),),
     "telegram": (("bot_token", "bot_token_env"),),
     "discord": (("bot_token", "bot_token_env"),),
     "slack": (("app_token", "app_token_env"), ("bot_token", "bot_token_env")),
@@ -53,6 +55,7 @@ _EXTERNAL_REQUIRED_SECRET_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 _EXTERNAL_ENV_ONLY_VARS: dict[str, tuple[str, ...]] = {
     "feishu": ("FEISHU_APP_ID", "FEISHU_APP_SECRET"),
+    "kook": ("KOOK_BOT_TOKEN",),
     "telegram": ("TELEGRAM_BOT_TOKEN",),
     "discord": ("DISCORD_BOT_TOKEN",),
     "slack": ("SLACK_APP_TOKEN", "SLACK_BOT_TOKEN"),
@@ -62,6 +65,7 @@ _EXTERNAL_ENV_ONLY_VARS: dict[str, tuple[str, ...]] = {
 # Exceed each adapter's own connect/readiness timeout so healthy slow handshakes are not aborted early.
 _CHANNEL_HEALTH_DEFAULT_TIMEOUTS: dict[str, int] = {
     "feishu": 45,
+    "kook": 45,
     "telegram": 90,
     "discord": 35,
     "slack": 65,

@@ -28,6 +28,7 @@ STATUS_ELEMENT_ID = "status_md"
 STREAM_ELEMENT_ID = "stream_md"
 
 CHANNEL_SECRET_FIELDS: dict[str, tuple[tuple[str, str, bool, str], ...]] = {
+    "kook": (("bot_token", "Bot Token", True, "输入 KOOK Bot Token"),),
     "telegram": (("bot_token", "Bot Token", True, "输入 Telegram Bot Token"),),
     "discord": (("bot_token", "Bot Token", True, "输入 Discord Bot Token"),),
     "feishu": (
@@ -951,6 +952,7 @@ def _input_element(
 def _channel_secret_fields(channel: str, *, lang: str) -> tuple[tuple[str, str, bool, str], ...]:
     if lang != "zh":
         en_map: dict[str, tuple[tuple[str, str, bool, str], ...]] = {
+            "kook": (("bot_token", "Bot Token", True, "Enter KOOK Bot Token"),),
             "telegram": (("bot_token", "Bot Token", True, "Enter Telegram Bot Token"),),
             "discord": (("bot_token", "Bot Token", True, "Enter Discord Bot Token"),),
             "feishu": (
