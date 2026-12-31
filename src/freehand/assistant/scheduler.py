@@ -1598,7 +1598,8 @@ class SchedulerManager:
                 elif kind == "heartbeat":
                     next_run = now + float(row["interval_s"] or 60.0)
                 elif kind == "once":
-                    next_run = float(row["run_at"]) if row["run_at"] is not None else now
+                    parsed_run_at = assistant_home.coerce_timestamp(row["run_at"])
+                    next_run = parsed_run_at if parsed_run_at is not None else now
                 elif kind == "file_watch":
                     next_run = now + float(row["interval_s"] or DEFAULT_WATCH_INTERVAL_S)
                     if not watch_state:
@@ -1940,8 +1941,11 @@ class SchedulerManager:
                 SELECT * FROM schedules
                 WHERE enabled = 1
                   AND (
-                    (kind IN ('cron', 'once', 'heartbeat') AND next_run_at IS NOT NULL AND next_run_at <= ?)
-                    OR (kind = 'file_watch' AND (next_run_at IS NULL OR next_run_at <= ?))
+                    (kind IN ('cron', 'once', 'heartbeat')
+                     AND next_run_at IS NOT NULL
+                     AND (next_run_at <= ? OR typeof(next_run_at) = 'text'))
+                    OR (kind = 'file_watch'
+                        AND (next_run_at IS NULL OR next_run_at <= ? OR typeof(next_run_at) = 'text'))
                   )
                 ORDER BY COALESCE(next_run_at, 0) ASC, created_at ASC
                 """,
@@ -1952,6 +1956,17 @@ class SchedulerManager:
                     sid = str(row["id"])
                     if sid in self._in_flight:
                         continue
+                    raw_next = row["next_run_at"]
+                    if isinstance(raw_next, str):
+                        coerced_next = assistant_home.coerce_timestamp(raw_next)
+                        if coerced_next is None:
+                            continue
+                        if coerced_next > now:
+                            conn.execute(
+                                "UPDATE schedules SET next_run_at = ? WHERE id = ?",
+                                (coerced_next, sid),
+                            )
+                            continue
                     kind = str(row["kind"])
                     if kind == "once":
                         conn.execute(
