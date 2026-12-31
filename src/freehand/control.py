@@ -1053,23 +1053,15 @@ class Controller:
     def _failover_plan(self) -> tuple[str, list[str], float, bool] | None:
         if os.environ.get("FREEHAND_API_BASE"):
             return None
+        # Workers pinned to an explicit --profile stay on that profile (even if it appears in fallbacks).
+        if session.info(self.dir).get("worker_profile"):
+            return None
         try:
             fb_cfg = self._provider_store().get_fallback_config()
         except Exception:  # noqa: BLE001
             return None
-        active = str(fb_cfg.get("active") or "").strip()
-        configured = [p for p in (fb_cfg.get("fallbacks") or []) if p]
-        worker_prof = str(session.info(self.dir).get("worker_profile") or "").strip()
-        if worker_prof:
-            primary = worker_prof
-            # Degrade explicit --profile workers to the active profile first, then configured fallbacks.
-            fallbacks: list[str] = []
-            for p in [active, *configured]:
-                if p and p != primary and p not in fallbacks:
-                    fallbacks.append(p)
-        else:
-            primary = active
-            fallbacks = [p for p in configured if p != primary]
+        primary = str(fb_cfg.get("active") or "").strip()
+        fallbacks = [p for p in (fb_cfg.get("fallbacks") or []) if p and p != primary]
         if not primary or not fallbacks:
             return None
         cur_prof = str(self.agent.cfg.get("profile_name") or "").strip()

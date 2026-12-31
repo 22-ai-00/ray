@@ -239,20 +239,15 @@ proxy settings (including SOCKS proxies via `socksio`).
   `deliver_proactive` / `ray notify` to the same chat during the turn, or turn completion while the summary call
   is in flight.
 
-### Named Worker Provider Profiles, Isolated Failover & Runtime Facts (`v0.2.32`)
+### Named Worker Provider Profiles (`v0.2.32`)
 
 - **Named profile routing (`--profile`)**: `ray worker spawn --profile <name>` (and `POST /api/assistant/workers`
   with `"profile"`) validates and routes a background worker to any named profile in `providers.json` (with
   optional `--model` override) without merging onto the active profile or ambient env overrides, and never persists
   raw API keys into `workers.sqlite`, `session.json`, `config.json`, or CLI output. Persists an additive
   `profile TEXT` column on `workers` (`ALTER TABLE workers ADD COLUMN profile TEXT`, read-only safe on legacy DBs).
-- **Isolated failover chain**: explicit `--profile` workers fail over from their requested profile to the active
-  profile first and then configured fallbacks, using an isolated per-controller `FallbackState` in `Hub.controller`
-  so worker degradation never pollutes `hub.fallback_state` or clobbers foreground cooldown/recovery state.
-- **Transparent runtime facts & minimal-primitive ethos**: worker records, `ray worker status`, and
-  `[worker-handback]` surface `actual_profile`, `actual_model`, and `failover_active` (showing
-  `<requested> -> <actual> (failover)` on fallback). Worktree/branch workflows remain in user/model `bash` per
-  FreeHand's minimal-primitive philosophy rather than harness wrappers.
+  Explicit `--profile` workers stay pinned to their requested profile (no automatic failover), while worktree/branch
+  workflows remain in user/model `bash` per FreeHand's minimal-primitive philosophy.
 
 ### Daily Reflection Contiguous Cursor Sync & Bounded Output (`v0.2.31`)
 

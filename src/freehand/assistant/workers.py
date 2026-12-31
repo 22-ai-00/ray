@@ -7,7 +7,6 @@ foreground chat, steering, and `/stop` never block or cancel background work.
 from __future__ import annotations
 
 import contextlib
-import json
 import math
 import os
 import queue
@@ -97,8 +96,6 @@ class WorkerError(ValueError):
 
 class WorkerNotFoundError(WorkerError):
     """Raised when no worker matches the requested ID or prefix."""
-
-
 
 
 def _parse_int_min(raw: Any, default: int, *, minimum: int = 1) -> int:
@@ -477,47 +474,14 @@ def readonly_list(
     return {"workers": items, "count": len(items), "summary": readonly_summary(target, limit=8, max_concurrent=cap)}
 
 
-def _session_runtime_facts(sdir: Path) -> tuple[str, str]:
-    """Read actual active (profile_name, model) from a worker session's config.json."""
-    cfg_path = sdir / "config.json"
-    if not cfg_path.is_file():
-        return "", ""
-    try:
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return "", ""
-    if not isinstance(cfg, dict):
-        return "", ""
-    return str(cfg.get("profile_name") or "").strip(), str(cfg.get("model") or "").strip()
-
-
 def _enrich_worker(record: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
     sid = record.get("session_id") or ""
-    req_profile = str(record.get("profile") or "").strip()
     if not sid:
-        return {
-            **record,
-            "actual_profile": req_profile,
-            "actual_model": str(record.get("model") or "").strip(),
-            "failover_active": False,
-            "transcript_tail": [],
-            "result_text": record.get("result_summary") or "",
-        }
+        return {**record, "transcript_tail": [], "result_text": record.get("result_summary") or ""}
     sdir = session.sessions_dir() / sid
     tail, final_text = _session_tail(sdir, full=full)
-    act_profile, act_model = _session_runtime_facts(sdir)
-    eff_profile = act_profile or req_profile
-    eff_model = act_model or str(record.get("model") or "").strip()
-    failover_active = bool(req_profile and act_profile and act_profile != req_profile)
     result_text = final_text if (full and final_text) else (record.get("result_summary") or final_text)
-    return {
-        **record,
-        "actual_profile": eff_profile,
-        "actual_model": eff_model,
-        "failover_active": failover_active,
-        "transcript_tail": tail,
-        "result_text": result_text,
-    }
+    return {**record, "transcript_tail": tail, "result_text": result_text}
 
 
 def readonly_get(worker_id: str, db_path: Path | None = None, *, full: bool = False) -> dict[str, Any] | None:
@@ -1495,17 +1459,10 @@ class WorkerManager:
                 f"- Worker `{rec['id']}` · **{rec['title']}** · status=`{rec['status']}`",
                 f"  cwd: `{rec['cwd']}`",
             ]
-            sid = str(rec.get("session_id") or "")
-            act_prof, act_model = _session_runtime_facts(session.sessions_dir() / sid) if sid else ("", "")
-            req_prof = str(rec.get("profile") or "").strip()
-            eff_prof = act_prof or req_prof
-            if req_prof and act_prof and act_prof != req_prof:
-                lines.append(f"  profile: `{req_prof}` -> `{act_prof}` (failover)")
-            elif eff_prof:
-                lines.append(f"  profile: `{eff_prof}`")
-            eff_model = act_model or str(rec.get("model") or "").strip()
-            if eff_model:
-                lines.append(f"  model: `{eff_model}`")
+            if rec.get("profile"):
+                lines.append(f"  profile: `{rec['profile']}`")
+            if rec.get("model"):
+                lines.append(f"  model: `{rec['model']}`")
             if rec.get("session_id"):
                 lines.append(f"  session_id: `{rec['session_id']}`")
             if rec.get("result_summary"):

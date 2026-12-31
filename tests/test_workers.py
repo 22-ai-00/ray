@@ -873,7 +873,7 @@ def test_worker_handback_reconcile_and_legacy_db_migration(tmp_path):
     # Strictly read-only helpers must work on the unmigrated DB and default new columns safely.
     ro_rec = workers_mod.readonly_get("w-leg11111", db_path)
     assert ro_rec is not None and ro_rec["handback"] == "always"
-    assert ro_rec["profile"] is None and ro_rec["failover_active"] is False
+    assert ro_rec["profile"] is None
     ro_list = workers_mod.readonly_list(db_path)
     assert ro_list["workers"][0]["handback"] == "always"
     ro_sum = workers_mod.readonly_summary(db_path)
@@ -915,7 +915,7 @@ def test_worker_handback_reconcile_and_legacy_db_migration(tmp_path):
     wm_init = workers_mod.WorkerManager(None, db_path=db_path)
     migrated_rec = wm_init.get_worker("w-leg11111")
     assert migrated_rec["handback"] == "always"
-    assert migrated_rec["profile"] is None and migrated_rec["failover_active"] is False
+    assert migrated_rec["profile"] is None
     with sqlite3.connect(str(db_path)) as chk_conn:
         cols = {str(r[1]) for r in chk_conn.execute("PRAGMA table_info(workers)").fetchall()}
     assert {"handback", "profile"}.issubset(cols)
@@ -1135,8 +1135,11 @@ def test_worker_spawn_profile_routing_override_and_secret_safety(tmp_path, capsy
         assert cli.main(["worker", "status", wid]) == 0
         out = capsys.readouterr().out
         assert "Profile: secondary" in out
-        assert "Model: secondary-model" in out
         assert dummy_secondary_key not in out
+        assert cli.main(["worker", "status", wid2]) == 0
+        out2 = capsys.readouterr().out
+        assert "Profile: secondary" in out2
+        assert "Model: secondary-fast-override" in out2
 
         # Unknown profile fails loudly with WorkerError and HTTP 400.
         with pytest.raises(workers_mod.WorkerError, match="ghost-prof"):
@@ -1155,20 +1158,20 @@ def test_worker_spawn_profile_routing_override_and_secret_safety(tmp_path, capsy
         srv_secondary.close()
 
 
-def test_worker_profile_failover_chain_and_runtime_facts(tmp_path, capsys):
+def test_worker_explicit_profile_pinned_without_failover(tmp_path):
     handback_payloads: list[str] = []
 
     def primary_handler(body):
         payload = _user_payload(body)
         if payload.startswith("[worker-handback]"):
             handback_payloads.append(payload)
-            return {"content": "FAILOVER_HANDBACK_OK"}
-        return {"content": "DEGRADED_TO_ACTIVE_OK"}
+            return {"content": "PINNED_FAIL_HANDBACK_OK"}
+        return {"content": "UNEXPECTED_PRIMARY_EXEC"}
 
     srv_primary = FakeChat([primary_handler] * 8)
     srv_broken = FakeChat([{"status": 500, "body": {"error": {"message": "upstream overloaded"}}}] * 16)
-    srv_last = FakeChat([{"content": "LAST_RESORT_OK"}] * 4)
-    httpd, hub, _local, base = _start_hub_with_local(tmp_path, max_workers=2)
+    srv_last = FakeChat([{"content": "UNEXPECTED_LAST_RESORT"}] * 4)
+    httpd, hub, _local, _base = _start_hub_with_local(tmp_path, max_workers=2)
     hub.workers.handback_coalesce_s = 0.05
     try:
         hub.providers.add_profile(
@@ -1193,50 +1196,29 @@ def test_worker_profile_failover_chain_and_runtime_facts(tmp_path, capsys):
         hub.providers.set_fallbacks(["alt-broken", "last-resort"])
 
         w = hub.workers.spawn(
-            "TRY_ALT_THEN_DEGRADE",
-            title="Failover worker",
+            "STAY_PINNED_ON_ALT",
+            title="Pinned profile worker",
             cwd=tmp_path,
             profile="alt-broken",
             handback="always",
         )
         wait_until(lambda: hub.workers.get_worker(w["id"])["reported_at"] is not None, timeout=15.0)
 
-        # Must try explicit --profile first, then degrade to active profile before last-resort.
+        # Explicit --profile stays pinned: no failover to active-main/last-resort, and fallback_state stays clean.
         assert len(srv_broken.requests) >= 1
         assert len(srv_last.requests) == 0
+        assert all(_user_payload(req).startswith("[worker-handback]") for req in srv_primary.requests)
         rec = hub.workers.get_worker(w["id"])
-        assert rec["status"] == "completed"
-        assert "DEGRADED_TO_ACTIVE_OK" in rec["result_summary"]
+        assert rec["status"] == "failed"
         assert rec["profile"] == "alt-broken"
-        assert rec["actual_profile"] == "active-main"
-        assert rec["actual_model"] == "active-main-model"
-        assert rec["failover_active"] is True
+        assert "actual_profile" not in rec and "failover_active" not in rec
+        assert hub.fallback_state.status()["degraded"] is False
 
-        # Explicit --profile worker failover must use an isolated FallbackState and not pollute hub.fallback_state.
-        worker_ctrl = hub.controller(rec["session_id"])
-        assert worker_ctrl._fallback_state is not hub.fallback_state
-        fb_status = hub.fallback_state.status()
-        assert fb_status["degraded"] is False
-        assert fb_status["primary"] == ""
-        assert fb_status["active_fallback"] == ""
-        assert fb_status["degraded_profiles"] == []
-
-        # Handback prompt transparently reports failover and actual model.
         assert len(handback_payloads) == 1
-        assert "profile: `alt-broken` -> `active-main` (failover)" in handback_payloads[0]
-        assert "model: `active-main-model`" in handback_payloads[0]
+        assert "profile: `alt-broken`" in handback_payloads[0]
+        assert "failover" not in handback_payloads[0]
 
-        # CLI status surfaces requested -> actual failover and model cleanly.
-        (assistant_home._resolve_home_path() / "hub.json").write_text(
-            json.dumps({"url": base, "token": hub.token, "pid": 1}),
-            encoding="utf-8",
-        )
-        assert cli.main(["worker", "status", w["id"]]) == 0
-        out = capsys.readouterr().out
-        assert "Profile: alt-broken -> active-main (failover)" in out
-        assert "Model: active-main-model" in out
-
-        # Pre-existing foreground degradation must stay intact when an explicit --profile worker fails over.
+        # Pre-existing foreground degradation stays intact when an explicit --profile worker fails.
         hub.fallback_state.activate_fallback(
             "active-main",
             "last-resort",
@@ -1244,13 +1226,13 @@ def test_worker_profile_failover_chain_and_runtime_facts(tmp_path, capsys):
             reason="HTTP 503",
         )
         w2 = hub.workers.spawn(
-            "TRY_ALT_WHILE_FG_DEGRADED",
-            title="Failover worker 2",
+            "PINNED_WHILE_FG_DEGRADED",
+            title="Pinned profile worker 2",
             cwd=tmp_path,
             profile="alt-broken",
             handback="never",
         )
-        wait_until(lambda: hub.workers.get_worker(w2["id"])["status"] == "completed", timeout=15.0)
+        wait_until(lambda: hub.workers.get_worker(w2["id"])["status"] == "failed", timeout=15.0)
         assert hub.fallback_state.is_primary_degraded("active-main") is True
         fg_status = hub.fallback_state.status()
         assert fg_status["primary"] == "active-main"
@@ -1301,7 +1283,7 @@ def test_worker_cli_profile_forwarding_and_output(tmp_path, capsys):
         assert cli.main(["worker", "status", rec["id"]]) == 0
         status_out = capsys.readouterr().out
         assert "Profile: cli-prof" in status_out
-        assert "Model: cli-prof-model" in status_out
+        assert srv.requests[0]["model"] == "cli-prof-model"
 
         rc_bad_prof = cli.main([
             "worker", "spawn", "BAD",
