@@ -1745,15 +1745,10 @@ def cmd_worker(args: argparse.Namespace) -> int:
         print(f"Worker {rec['id']} — {rec['title']}")
         print(f"Status: {rec['status']}")
         print(f"CWD: {rec['cwd']}")
-        req_prof = rec.get("profile") or ""
-        act_prof = rec.get("actual_profile") or req_prof
-        if req_prof and act_prof and act_prof != req_prof:
-            print(f"Profile: {req_prof} -> {act_prof} (failover)")
-        elif act_prof:
-            print(f"Profile: {act_prof}")
-        act_model = rec.get("actual_model") or rec.get("model") or ""
-        if act_model:
-            print(f"Model: {act_model}")
+        if rec.get("profile"):
+            print(f"Profile: {rec['profile']}")
+        if rec.get("model"):
+            print(f"Model: {rec['model']}")
         if rec.get("session_id"):
             print(f"Session: {rec['session_id']}")
         if rec.get("origin_platform") or rec.get("origin_chat_id"):
