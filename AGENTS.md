@@ -54,9 +54,10 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
   the shell.
 - **PR acceptance & review bar (subtraction-first)**: before reviewing edge cases, apply three questions: (1) does it
   fix a real crash/channel/protocol bug or decide for the model; (2) can the model solve it via `bash` + context;
-  (3) new-feature PRs adding `>~150` LOC in `src/` pause for owner approval. During PR review, fix only real errors,
-  crashes, data-loss, secret-leaks, or hard lint/test failures; never pile defensive locks or routing clamps onto
-  `manager.py` or `triage.py`.
+  (3) new-feature PRs adding `>~150` LOC in `src/` pause for owner approval. Instance-local rules or limits belong in
+  an individual assistant's `~/.ray-fh/` (model-decided), not in shared framework PRs. During PR review, fix only real
+  errors, crashes, data-loss, secret-leaks, or hard lint/test failures; never pile defensive locks or routing clamps
+  onto `manager.py` or `triage.py`.
 - A change in behaviour comes with a test. Never call a real model API from a test.
 - The version lives in four places that must match: `__version__` in `src/freehand/__init__.py`, `VERSION` in
   `src/freehand/runtime/agent.py`, `version` in `desktop/package.json`, and `desktop/package-lock.json`.

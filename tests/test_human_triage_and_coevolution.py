@@ -627,24 +627,24 @@ def test_minimalist_soul_compass_in_self_skills_and_reflection(tmp_path):
     en_self = assistant_home.DEFAULT_SELF_MD_EN
     assert "9. **极简内核罗盘" in zh_self
     assert "极薄外壳 + 强模型 + bash" in zh_self
-    assert "~/.ray-fh/" in zh_self and "优先做减法" in zh_self
-    assert "不要轻易给 Ray 源码提新功能或防御性加固 PR" in zh_self
+    assert "仅影响当前实例" in zh_self and "~/.ray-fh/" in zh_self and "自主决定" in zh_self
+    assert "绝不把单实例规则/自约束推成共享" in zh_self and "22-ai-00/ray" in zh_self
     assert "净减法" in zh_self
     assert len(zh_self) < 3400
 
     assert "9. **Minimalist Core Compass" in en_self
-    assert "razor-thin shell + frontier" in en_self
-    assert "~/.ray-fh/" in en_self and "prefer subtraction over addition" in en_self
-    assert "Do not casually open feature or defensive-hardening PRs" in en_self
+    assert "razor-thin shell +" in en_self
+    assert "affecting only this" in en_self and "decide freely inside" in en_self and "~/.ray-fh/" in en_self
+    assert "NOT pushing instance-local rules or limits into shared" in en_self and "22-ai-00/ray" in en_self
     assert "net-subtraction" in en_self
     assert len(en_self) < 3400
 
     zh_ps = assistant_home.DEFAULT_STARTER_SKILLS["problem-solving"]
     en_ps = assistant_home.DEFAULT_STARTER_SKILLS_EN["problem-solving"]
-    assert "~/.ray-fh/" in zh_ps and "净减法" in zh_ps and "freehand rsi" in zh_ps
-    assert "严禁往外壳加锁" in zh_ps
-    assert "~/.ray-fh/" in en_ps and "net-subtraction" in en_ps and "freehand rsi" in en_ps
-    assert "never add harness locks or toggles" in en_ps
+    assert "仅影响自身" in zh_ps and "~/.ray-fh/" in zh_ps and "自主决定" in zh_ps
+    assert "绝不推成共享外壳 PR" in zh_ps and "净减法" in zh_ps and "freehand rsi" in zh_ps
+    assert "instance-local habits, necessary self-restrictions" in en_ps and "freely inside `~/.ray-fh/`" in en_ps
+    assert "never push them as shared harness PRs" in en_ps and "net-subtraction" in en_ps and "freehand rsi" in en_ps
 
     home = assistant_home.AssistantHome(tmp_path / "ray-compass")
     ctx = {
@@ -658,9 +658,12 @@ def test_minimalist_soul_compass_in_self_skills_and_reflection(tmp_path):
     }
     for tier in ("light", "daily", "weekly"):
         p_zh = reflection.build_reflection_prompt(tier, home, ctx, lang="zh")
-        assert "~/.ray-fh/" in p_zh and "不要随意给 Ray 源码提 PR" in p_zh and "净减法" in p_zh
+        assert "仅影响当前实例" in p_zh and "自主沉淀" in p_zh and "~/.ray-fh/" in p_zh
+        assert "绝不把单实例规则/自约束做成共享 Ray 源码 PR" in p_zh and "净减法" in p_zh
         p_en = reflection.build_reflection_prompt(tier, home, ctx, lang="en")
-        assert "~/.ray-fh/" in p_en and "do NOT open Ray source PRs" in p_en and "net subtraction" in p_en
+        assert "affecting only this instance" in p_en and "freely inside" in p_en and "~/.ray-fh/" in p_en
+        assert "do NOT turn instance-local rules/limits into shared Ray source PRs" in p_en
+        assert "net subtraction" in p_en
 
 
 # ---- 7. Concentric idle learning (check_idle_explore & rotation) ------------------------------------------------ #
