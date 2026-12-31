@@ -139,6 +139,22 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Minimalist Soul Compass & Subtraction-First PR Bar (`v0.2.38`)
+
+- **Minimalist core compass in `DEFAULT_SELF_MD` / `DEFAULT_SELF_MD_EN` (`src/freehand/assistant/home.py`)**:
+  added Rule 9 anchoring Ray to FreeHand's "razor-thin shell + frontier model + bash" thesis, preferring
+  subtraction over addition, fixing workflow or UX friction inside `~/.ray-fh/` first (memory, `topics/`,
+  `skills/`, `bin/`), and restricting repo edits/PRs to real errors, crashes, data loss, secret leaks, hard
+  channel/protocol bugs, or net-subtraction removing locks. Tightened the English `DEFAULT_SELF_MD_EN` prose so
+  both starter docs stay comfortably below the 0.85 `near_limit` startup budget warning threshold.
+- **Starter skill & reflection guardrails (`home.py`, `src/freehand/assistant/reflection.py`)**: refined the
+  `freehand rsi` bullet in `problem-solving` (ZH/EN) and added bilingual constraints to
+  `build_reflection_prompt()` (`light`, `daily`, `weekly`) keeping reflection wins inside `~/.ray-fh/` and
+  barring defensive-lock or config-toggle source PRs unless fixing real bugs or performing net subtraction.
+- **Subtraction-first PR acceptance & review bar (`AGENTS.md`)**: codified the 3-question check before
+  reviewing edge cases, owner-approval pause for new-feature PRs adding `>~150` LOC in `src/`, and strict
+  review restraint against piling defensive locks or routing clamps onto `manager.py` or `triage.py`.
+
 ### Resilient ISO-8601 & Invalid Timestamp Handling (`v0.2.37`)
 
 - **Shared ISO-8601 / invalid timestamp coercion across assistant SQLite stores (PR #31)**: added
