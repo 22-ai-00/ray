@@ -88,6 +88,7 @@ _CHANNEL_TEMPLATES: dict[str, tuple[tuple[str, str, bool], ...]] = {
         ("address", "EMAIL_ADDRESS", False),
         ("password", "EMAIL_PASSWORD", True),
     ),
+    "kook": (("bot_token", "KOOK_BOT_TOKEN", True),),
 }
 
 
@@ -1948,6 +1949,83 @@ def run_setup_wizard(
                             )
                         else:
                             results["channels"] = qr_res
+            elif plat == "kook":
+                from freehand.gateway import kook_setup
+
+                mode = _prompt_choice(
+                    t("选择 KOOK 机器人配置方式：", "Select KOOK bot setup mode:"),
+                    [
+                        (
+                            "guided",
+                            t(
+                                "引导配置并验证 Bot Token（推荐）",
+                                "Guided setup with live Bot Token verification (Recommended)",
+                            ),
+                        ),
+                        (
+                            "manual",
+                            t(
+                                "手动填入环境变量或配置项",
+                                "Enter env var / config fields manually",
+                            ),
+                        ),
+                    ],
+                    default_idx=0,
+                    lang=lang,
+                    input_fn=in_fn,
+                    output_fn=out_fn,
+                ).strip().lower()
+                if mode == "manual":
+                    results["channels"] = _configure_channel_manual(
+                        "kook",
+                        home_root=home_root,
+                        input_fn=in_fn,
+                        secret_fn=sec_fn,
+                        output_fn=out_fn,
+                        lang=lang,
+                    )
+                else:
+                    client_id = in_fn(
+                        t(
+                            "可选 KOOK Client ID（用于生成邀请链接，留空跳过）：",
+                            "Optional KOOK Client ID (for invite URL, Enter to skip): ",
+                        )
+                    ).strip()
+                    owner_id = in_fn(
+                        t(
+                            "可选主人 KOOK user_id（留空则稍后私聊配对）：",
+                            "Optional owner KOOK user_id (Enter to pair via DM later): ",
+                        )
+                    ).strip()
+                    k_res = kook_setup.run_kook_guided_setup(
+                        client_id=client_id,
+                        owner_id=owner_id,
+                        home_root=home_root,
+                        input_fn=in_fn,
+                        secret_fn=sec_fn,
+                        output_fn=out_fn,
+                        lang=lang,
+                    )
+                    if k_res.get("ok"):
+                        results["channels"] = k_res
+                    else:
+                        fb_ans = in_fn(
+                            t(
+                                "是否改为手动填写 KOOK 环境变量或配置？[y/N]: ",
+                                "Fall back to manual KOOK env-var / config entry? [y/N]: ",
+                            )
+                        ).strip().lower()
+                        if fb_ans in ("y", "yes"):
+                            results["channels"] = _configure_channel_manual(
+                                "kook",
+                                home_root=home_root,
+                                input_fn=in_fn,
+                                secret_fn=sec_fn,
+                                output_fn=out_fn,
+                                lang=lang,
+                            )
+                        else:
+                            results["channels"] = k_res
             elif plat in _CHANNEL_TEMPLATES:
                 results["channels"] = _configure_channel_manual(
                     plat,
