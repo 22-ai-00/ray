@@ -139,6 +139,25 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### FreeHand Minimalism Audit of v0.2.31–v0.2.39 (`v0.2.40`)
+
+- **Net `-1,174` LOC minimalism audit (PR #32; `src/` `-590` LOC)**: audited `v0.2.31`–`v0.2.39` against
+  FreeHand's razor-thin harness principle, reverting two over-engineered harness features and slimming four layers
+  of redundant machinery down to minimal primitives:
+  - Reverted Linux `systemd` post-restart owner notification receipts (`--no-notify`, `/api/assistant/notify` hook)
+    while keeping the `8s` pre-stop grace delay.
+  - Reverted `refusal_fallback` per-turn model switching and session-config restore machinery (`stopped_refusal`
+    stops the turn directly).
+  - Pinned explicit `--profile` background workers to their requested profile without custom failover chains,
+    isolated per-controller `FallbackState`, or `actual_profile`/`actual_model`/`failover_active` runtime facts.
+  - Deduplicated `format_timestamp_iso()` through `coerce_timestamp()` in `src/freehand/assistant/home.py`.
+  - Replaced the hand-rolled `_strip_markdown_code` lexer in `src/freehand/gateway/adapters/feishu.py` with a
+    compact regex (`_BLANK_LINE_RE` + `_INLINE_CODE_SPAN_RE`).
+  - Dropped dead proactive check-in/triage parameters (`step_elapsed_s`, `tool_count`, `checkin_index`,
+    `persona_cue`, `triage_config`, `is_peer_bot`, `active_turn_text`) and the unused `synthesize_status_reply`
+    wrapper.
+  - Reused `control.await_turn_reply()` in `workers._deliver_handback_batch()` instead of a duplicate event pump.
+
 ### Phase A Low-Risk Harness Slimming (`v0.2.39`)
 
 - **A1 — Proactive check-in dead code & regex censors (`src/freehand/gateway/triage.py`, `+7/-184`, net `-177`)**:
