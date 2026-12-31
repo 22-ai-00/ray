@@ -72,6 +72,8 @@ _MENTION_RE = re.compile(r"@_user_\d+\s*")
 _FEISHU_MENTION_ID_RE = re.compile(r"^(?:ou_|on_)[A-Za-z0-9_-]+$")
 _FEISHU_AT_TAG_RE = re.compile(r'<at\s+[^>]*\buser_id\s*=\s*["\']([^"\']+)["\'][^>]*>.*?</at>', re.DOTALL | re.IGNORECASE)
 _FEISHU_AT_NAME_UNSAFE_RE = re.compile(r'[<>"\r\n]+')
+_BLANK_LINE_RE = re.compile(r"(\n[ \t\r]*\n)")
+_INLINE_CODE_SPAN_RE = re.compile(r"(\\[\\`])|(`+)(?!`).+?(?<!`)\2(?!`)|(`+)", re.DOTALL)
 _REACTION_CACHE_MAX = 512
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CARDKIT_PERMISSION_CODES = frozenset({99991672, 99991679, 99991680, 99991681, 230003, 230010})
@@ -222,72 +224,22 @@ def is_valid_feishu_mention_id(user_id: str | None) -> bool:
 
 
 def _strip_markdown_code(text: str) -> str:
-    """Remove CommonMark fenced code blocks and inline backtick code spans.
-
-    Used when auto-detecting inline `<at user_id="...">...</at>` tags so code
-    examples stay rendered inside rich Markdown cards rather than downgrading to
-    plain text or triggering unintended Feishu mentions.
-    """
+    """Remove CommonMark fenced code blocks and inline backtick code spans."""
     if not text or ("`" not in text and "~" not in text):
         return text
-
     kept_lines: list[str] = []
     fence: tuple[str, int, str] | None = None
     for line in text.splitlines(keepends=True):
         next_fence = _update_fence(line.rstrip("\r\n"), fence)
-        if fence is None and next_fence is None:
-            kept_lines.append(line)
-        else:
-            kept_lines.append("\n")
+        kept_lines.append(line if (fence is None and next_fence is None) else "\n")
         fence = next_fence
     body = "".join(kept_lines)
     if "`" not in body:
         return body
-
-    out: list[str] = []
-    i = 0
-    n = len(body)
-    while i < n:
-        ch = body[i]
-        if ch == "\\" and i + 1 < n and body[i + 1] in ("\\", "`"):
-            out.append(body[i : i + 2])
-            i += 2
-            continue
-        if ch == "`":
-            run = 1
-            while i + run < n and body[i + run] == "`":
-                run += 1
-            pos = i + run
-            close_at = -1
-            while pos < n:
-                if body[pos] == "\n":
-                    nxt = pos + 1
-                    while nxt < n and body[nxt] in (" ", "\t", "\r"):
-                        nxt += 1
-                    if nxt < n and body[nxt] == "\n":
-                        break
-                    pos += 1
-                    continue
-                if body[pos] == "`":
-                    c_run = 1
-                    while pos + c_run < n and body[pos + c_run] == "`":
-                        c_run += 1
-                    if c_run == run:
-                        close_at = pos
-                        break
-                    pos += c_run
-                    continue
-                pos += 1
-            if close_at != -1:
-                out.append(" ")
-                i = close_at + run
-                continue
-            out.append(body[i : i + run])
-            i += run
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+    return "".join(
+        _INLINE_CODE_SPAN_RE.sub(lambda m: m.group(1) or m.group(3) or " ", part) if "`" in part else part
+        for part in _BLANK_LINE_RE.split(body)
+    )
 
 
 def extract_inline_feishu_mentions(text: str) -> list[str]:
